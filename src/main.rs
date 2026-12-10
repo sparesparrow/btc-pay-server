@@ -13,6 +13,7 @@ mod nextdns;
 mod onchain;
 mod sitegen;
 mod tasker;
+mod tick;
 mod tls;
 #[allow(dead_code)]
 mod watcher;
@@ -22,11 +23,12 @@ use std::path::PathBuf;
 use config::Config;
 
 fn usage() -> ! {
-    eprintln!("usage: paygate gen | serve | check-nextdns | ca init | ca export | tasker --slug S --apps a,b [--config paygate.toml]");
+    eprintln!("usage: paygate gen | serve | check-nextdns | tick | ca init | ca export | tasker --slug S --apps a,b [--config paygate.toml] [--db path]");
     std::process::exit(64);
 }
 
-fn parse_args(args: &[String]) -> Option<(String, PathBuf)> {
+/// (command, config path, optional `--db` override of `db_path`).
+fn parse_args(args: &[String]) -> Option<(String, PathBuf, Option<PathBuf>)> {
     let mut cmd = args.first()?.clone();
     let mut skip = 1;
     if cmd == "ca" {
@@ -34,17 +36,19 @@ fn parse_args(args: &[String]) -> Option<(String, PathBuf)> {
         skip = 2;
     }
     let mut path = PathBuf::from("paygate.toml");
+    let mut db = None;
     let mut rest = args[skip..].iter();
     while let Some(a) = rest.next() {
         match a.as_str() {
             "--config" => path = PathBuf::from(rest.next()?),
+            "--db" => db = Some(PathBuf::from(rest.next()?)),
             "--slug" | "--apps" if cmd == "tasker" => {
                 rest.next()?;
             }
             _ => return None,
         }
     }
-    Some((cmd, path))
+    Some((cmd, path, db))
 }
 
 async fn check_nextdns(cfg: &Config) -> i32 {
@@ -100,6 +104,43 @@ async fn check_nextdns(cfg: &Config) -> i32 {
         }
     }
     code
+}
+
+/// One watcher pass for scheduled runs. Output is counts and error classes only
+/// (the logs of a public repo); no logger is installed for this command.
+async fn tick(cfg: Config) -> i32 {
+    use std::sync::Arc;
+    let key = match Config::nextdns_api_key(&|k| std::env::var(k).ok()) {
+        Ok(k) => k,
+        Err(_) => {
+            println!("error kind=config");
+            return 1;
+        }
+    };
+    let ledger = match ledger::Ledger::open(&cfg.db_path) {
+        Ok(l) => Arc::new(l),
+        Err(_) => {
+            println!("error kind=ledger");
+            return 1;
+        }
+    };
+    let nd = Arc::new(nextdns::NextDns::new(
+        key,
+        cfg.nextdns.profile.clone(),
+        "https://api.nextdns.io".into(),
+        cfg.nextdns.dry_run,
+    ));
+    let chain: Arc<dyn onchain::ChainSource> =
+        Arc::new(onchain::Esplora::new(&cfg.chain.esplora_url));
+    tick::run(
+        Arc::new(cfg),
+        chain,
+        ledger,
+        nd,
+        chrono::Utc::now(),
+        &mut std::io::stdout(),
+    )
+    .await
 }
 
 async fn serve(cfg: Config) -> i32 {
@@ -201,24 +242,39 @@ async fn serve(cfg: Config) -> i32 {
 }
 
 fn main() {
-    env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some((cmd, path)) = parse_args(&args) else {
+    let Some((cmd, path, db)) = parse_args(&args) else {
         usage()
     };
+    // `tick` runs in public CI logs: watcher log lines carry slugs and domains, so no logger.
+    if cmd != "tick" {
+        env_logger::init();
+    }
     if !matches!(
         cmd.as_str(),
-        "gen" | "serve" | "check-nextdns" | "ca init" | "ca export" | "tasker"
+        "gen" | "serve" | "check-nextdns" | "tick" | "ca init" | "ca export" | "tasker"
     ) {
         usage();
     }
-    let cfg = match Config::load(&path) {
+    let mut cfg = match Config::load(&path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: {e:#}");
+            // The config error can quote values; keep it generic for `tick`.
+            if cmd == "tick" {
+                println!("error kind=config");
+            } else {
+                eprintln!("error: {e:#}");
+            }
             std::process::exit(1);
         }
     };
+    if let Some(db) = db {
+        cfg.db_path = db;
+    }
+    if cmd == "tick" {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        std::process::exit(rt.block_on(tick(cfg)));
+    }
     if cmd == "check-nextdns" {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         std::process::exit(rt.block_on(check_nextdns(&cfg)));
@@ -302,4 +358,24 @@ fn main() {
     }
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     std::process::exit(rt.block_on(serve(cfg)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_db_override() {
+        let (cmd, cfg, db) =
+            parse_args(&v(&["tick", "--config", "c.toml", "--db", "x/p.db"])).unwrap();
+        assert_eq!(cmd, "tick");
+        assert_eq!(cfg, PathBuf::from("c.toml"));
+        assert_eq!(db, Some(PathBuf::from("x/p.db")));
+        assert_eq!(parse_args(&v(&["tick"])).unwrap().2, None);
+        assert!(parse_args(&v(&["tick", "--db"])).is_none());
+    }
 }

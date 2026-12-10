@@ -13,6 +13,7 @@ Binárka `paygate`:
 - `paygate serve` běží doma (systemd). Každých `poll_seconds` stáhne příchozí transakce adres přes Esplora,
   připíše minuty do SQLite, srovná okna s NextDNS (rewrite domén klienta na `gate_ip`) a na portu 80 vrací
   podle `Host` stránku klienta; jinak `site/` a `GET /api/status/{slug}`.
+- `paygate tick [--config C] [--db soubor]` udělá jeden průchod hlídače (pro plánované běhy, viz Běh v GitHub Actions).
 - `paygate check-nextdns` ověří API klíč a jeho rozsah (musí vidět jen profil `e5837e`).
 - `paygate ca init|export` a `paygate tasker --slug S --apps a,b` pro varianty A a C.
 
@@ -94,6 +95,78 @@ Obě služby hostují stejný adresář `site/`.
   na Vercelu se nahrává výstup `paygate gen` ručně (`vercel deploy --prod` z adresáře s `site/`) až s
   nastavenou skutečnou adresou.
 - Stránky používají vložené CSS a relativní odkazy, takže fungují i pod podcestou repa.
+
+## Běh v GitHub Actions
+
+Místo trvale běžícího `paygate serve` může každých 5 minut běžet `paygate tick` (jeden průchod
+hlídače) ve workflow `.github/workflows/watch.yml`. Hodí se pro režim `denylist_pause`: domény
+trvale leží na denylistu NextDNS (= blokované); platba nastaví položky na `active:false` na zaplacené
+okno, po vypršení zase `active:true`. Podsložky domén denylist pokrývá automaticky.
+
+**Dvě tajemství** (Settings, Secrets and variables, Actions):
+
+- `NEXTDNS_API_KEY`: klíč z `my.nextdns.io/account`.
+- `PAYGATE_CONFIG`: celý obsah `paygate.toml` (skutečná adresa a domény). Do repa se nikdy nedává.
+
+Příklad konfigurace pro tento režim (`db_path` se ve workflow přepíše na `state/paygate.db`):
+
+```toml
+db_path = "paygate.db"
+
+[chain]
+network = "bitcoin"
+esplora_url = "https://mempool.space/api"
+min_confirmations = 1
+
+[nextdns]
+profile = "e5837e"
+gate_ip = "192.168.1.10"   # v tomto režimu se nepoužije, ale pole je povinné
+dry_run = true             # PRVNÍ BĚH VŽDY NASUCHO; viz kontrolní seznam
+
+[[clients]]
+slug = "k7f3q9x2m4aa"      # náhodný token, min. 12 znaků
+label = "Test"
+# POZOR: veřejně známá testovací adresa BIP84 z testovacích vektorů. Jen příklad,
+# nikdy na ni neposílej peníze. Nahraď adresou z vlastní peněženky.
+address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+domains = ["blocked.example"]
+mode = "denylist_pause"
+price_sats_per_hour = 1000
+min_sats = 500
+```
+
+**Kontrolní seznam prvního spuštění**
+
+1. Ulož obě tajemství. V `PAYGATE_CONFIG` nech `dry_run = true`.
+2. Spusť workflow `Watch` ručně (Actions, Run workflow). První běh založí větev `paygate-state`
+   s `paygate.db` a vezme dosavadní platby na adrese jako historii (nikdy je nepřipíše).
+3. V logu má být řádek `credited=0 opened=0 closed=0 errors=0`. Na nasucho se NextDNS nevolá vůbec.
+4. Změň `dry_run` na `false` v tajemství `PAYGATE_CONFIG`. Další běh doplní chybějící položky denylistu
+   jako `active:true` (zablokováno) a položku nalezenou pozastavenou bez platného okna zase zablokuje.
+   Cizí položky denylistu se nemění.
+5. Ověř v NextDNS, že domény jsou blokované. Pak zkus malou platbu.
+
+Pokud větev `paygate-state` existuje, ale chybí v ní `paygate.db`, workflow záměrně selže (nová DB
+by vzala skutečné platby jako historii). Obnov soubor z historie větve. Novou DB si workflow založí
+jen při úplně prvním běhu, kdy větev vůbec neexistuje. Chyby ticku (NextDNS, Esplora) běh označí jako
+neúspěšný, ale nový stav se uloží i tak.
+
+**Co je třeba vědět**
+
+- GitHub může naplánovaný běh zpozdit nebo úplně přeskočit (zvlášť v hodinách špičky). Okno se proto
+  může zavřít až o ~5 až 10 minut později, než vypršelo.
+- U veřejného repa GitHub naplánované workflow po 60 dnech bez aktivity v repu vypne. Je potřeba ho
+  znovu zapnout (nebo čas od času něco commitnout do `main`; commity do `paygate-state` se nepočítají jako jistota).
+- Logy a větev `paygate-state` jsou veřejné. Log obsahuje jen počty a obecné třídy chyb
+  (`credited=0 opened=0 closed=0 errors=1 kind=nextdns`), nikdy adresy, domény ani částky. Větev stavu
+  obsahuje jen data veřejná na blockchainu (txid, sats) a slug klienta.
+- `min_confirmations` (výchozí 1): platba otevře okno až po potvrzení, takže první minuty po odeslání
+  se nic neděje.
+- Workflow nemá triggery `push` ani `pull_request`, takže se tajemství k forkům nedostanou.
+- První sestavení bez cache může přesáhnout `timeout-minutes: 4`; při prvním ručním běhu případně limit
+  dočasně zvyš. Další běhy používají cache.
+- Drift (ruční změna položky v NextDNS) se opravuje při každém běhu pro denylist klienty
+  (blokované bez okna, odblokované s oknem).
 
 ## Tři varianty zobrazení stránky
 
