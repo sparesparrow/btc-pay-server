@@ -18,6 +18,8 @@ poll_seconds = 30
 [nextdns]
 profile = "e5837e"
 gate_ip = "192.168.1.10"
+# Rozhraní, na kterých brána poslouchá na portech 80/443 (výchozí = všechny gate_ips, ne všechna rozhraní).
+# gate_bind = "0.0.0.0"   # jen když to opravdu chceš (veřejná IP / přesměrování portů = vidí to internet)
 dry_run = false
 
 [[clients]]

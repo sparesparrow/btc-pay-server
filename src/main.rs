@@ -194,17 +194,21 @@ async fn serve(cfg: Config) -> i32 {
         }
     };
     // Gated domains resolve to the gate on port 80; may need privileges.
-    match std::net::TcpListener::bind("0.0.0.0:80") {
-        Ok(l80) => match server.listen(l80) {
-            Ok(s) => server = s,
+    // Bound to the gate IPs only (not every interface) unless nextdns.gate_bind says otherwise.
+    let gate_binds = cfg.gate_bind_ips();
+    for ip in &gate_binds {
+        match std::net::TcpListener::bind((*ip, 80)) {
+            Ok(l80) => match server.listen(l80) {
+                Ok(s) => server = s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            },
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("error: cannot listen on {ip}:80: {e} (gated domains need port 80; set nextdns.gate_bind)");
                 return 1;
             }
-        },
-        Err(e) => {
-            eprintln!("error: cannot listen on 0.0.0.0:80: {e} (gated domains need port 80)");
-            return 1;
         }
     }
     // HTTPS on 443 with certificates from the local CA; skipped when no CA exists.
@@ -213,13 +217,15 @@ async fn serve(cfg: Config) -> i32 {
         match tls::Resolver::new(&cfg.ca_dir, domains) {
             Ok(r) => {
                 let tls_cfg = tls::server_config(Arc::new(r));
-                server = match server.bind_rustls_0_23("0.0.0.0:443", tls_cfg) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error: cannot listen on 0.0.0.0:443: {e}");
-                        return 1;
-                    }
-                };
+                for ip in &gate_binds {
+                    server = match server.bind_rustls_0_23((*ip, 443), tls_cfg.clone()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("error: cannot listen on {ip}:443: {e}");
+                            return 1;
+                        }
+                    };
+                }
             }
             Err(e) => {
                 eprintln!("error: {e:#}");

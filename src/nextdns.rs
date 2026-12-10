@@ -64,6 +64,13 @@ impl NextDns {
         }
     }
 
+    /// The API key as a header value that reqwest/hyper never print in debug output.
+    fn key_header(&self) -> reqwest::header::HeaderValue {
+        let mut v = reqwest::header::HeaderValue::from_str(&self.api_key).expect("valid key");
+        v.set_sensitive(true);
+        v
+    }
+
     fn url(&self, tail: &str) -> String {
         format!("{}/profiles/{}{}", self.base_url, self.profile, tail)
     }
@@ -81,7 +88,7 @@ impl NextDns {
         let resp = self
             .http
             .get(self.url("/rewrites"))
-            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Key", self.key_header())
             .send()
             .await?;
         let body: Data<Vec<Rewrite>> = Self::check(resp).await?.json().await?;
@@ -92,7 +99,7 @@ impl NextDns {
         let resp = self
             .http
             .get(format!("{}/profiles", self.base_url))
-            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Key", self.key_header())
             .send()
             .await?;
         let body: Data<Vec<ProfileRow>> = Self::check(resp).await?.json().await?;
@@ -155,7 +162,7 @@ impl NextDns {
         let resp = self
             .http
             .post(self.url("/rewrites"))
-            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Key", self.key_header())
             .json(&serde_json::json!({"name": domain, "content": ip}))
             .send()
             .await?;
@@ -170,7 +177,7 @@ impl NextDns {
             let resp = self
                 .http
                 .delete(self.url(&format!("/rewrites/{}", r.id)))
-                .header("X-Api-Key", &self.api_key)
+                .header("X-Api-Key", self.key_header())
                 .send()
                 .await?;
             Self::check(resp).await?;
@@ -182,7 +189,7 @@ impl NextDns {
         let resp = self
             .http
             .patch(self.url(&format!("/denylist/{domain}")))
-            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Key", self.key_header())
             .json(&serde_json::json!({"active": active}))
             .send()
             .await?;
@@ -200,7 +207,7 @@ impl NextDns {
         let resp = self
             .http
             .get(self.url("/denylist"))
-            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Key", self.key_header())
             .send()
             .await?;
         let body: Data<Vec<DenyEntry>> = Self::check(resp).await?.json().await?;
@@ -232,7 +239,7 @@ impl NextDns {
         let resp = self
             .http
             .post(self.url("/denylist"))
-            .header("X-Api-Key", &self.api_key)
+            .header("X-Api-Key", self.key_header())
             .json(&serde_json::json!({"id": domain, "active": active}))
             .send()
             .await?;
@@ -290,6 +297,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(s)
             .await;
+    }
+
+    #[test]
+    fn api_key_header_is_marked_sensitive() {
+        let nd = NextDns::new("test-key".into(), "e5837e".into(), "http://x".into(), false);
+        assert!(nd.key_header().is_sensitive());
+        assert_eq!(nd.key_header().to_str().unwrap(), "test-key");
     }
 
     #[tokio::test]

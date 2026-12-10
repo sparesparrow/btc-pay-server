@@ -48,6 +48,9 @@ pub struct NextDnsConfig {
     /// LAN and/or Tailscale IPs of the gate that serves the replacement page.
     /// At least one, no duplicates; the first is the primary one (redirect targets).
     pub gate_ips: Vec<IpAddr>,
+    /// Address(es) the gate listens on for ports 80/443; defaults to every `gate_ips` entry
+    /// (set `0.0.0.0` for all interfaces).
+    pub gate_bind: Option<IpAddr>,
 }
 
 impl NextDnsConfig {
@@ -65,6 +68,7 @@ struct RawNextDns {
     /// Legacy single address, same as `gate_ips = [x]`.
     gate_ip: Option<IpAddr>,
     gate_ips: Option<Vec<IpAddr>>,
+    gate_bind: Option<IpAddr>,
 }
 
 impl TryFrom<RawNextDns> for NextDnsConfig {
@@ -88,6 +92,7 @@ impl TryFrom<RawNextDns> for NextDnsConfig {
             profile: r.profile,
             dry_run: r.dry_run,
             gate_ips,
+            gate_bind: r.gate_bind,
         })
     }
 }
@@ -207,6 +212,14 @@ fn scan_private(v: &toml::Value) -> bool {
 }
 
 impl Config {
+    /// Addresses for the gate's ports 80/443: `gate_bind` if set, otherwise every gate IP.
+    pub fn gate_bind_ips(&self) -> Vec<IpAddr> {
+        match self.nextdns.gate_bind {
+            Some(ip) => vec![ip],
+            None => self.nextdns.gate_ips.clone(),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
@@ -334,6 +347,41 @@ min_sats = 500
 
     fn one(slug: &str, addr: &str, domain: &str) -> String {
         base("bitcoin") + &client(slug, addr, domain)
+    }
+
+    #[test]
+    fn gate_binds_to_every_gate_ip_by_default() {
+        let c = load_str(&base("bitcoin")).unwrap();
+        assert_eq!(
+            c.gate_bind_ips(),
+            vec!["192.168.1.10".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn gate_binds_to_all_lan_and_tailscale_ips() {
+        let t = base("bitcoin").replace(
+            "gate_ip = \"192.168.1.10\"",
+            "gate_ips = [\"192.168.1.10\", \"100.64.0.7\"]",
+        );
+        let c = load_str(&t).unwrap();
+        assert_eq!(
+            c.gate_bind_ips(),
+            vec![
+                "192.168.1.10".parse::<IpAddr>().unwrap(),
+                "100.64.0.7".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn gate_bind_can_be_overridden_and_garbage_is_rejected() {
+        let c = load_str(&format!("{}gate_bind = \"10.0.0.5\"\n", base("bitcoin"))).unwrap();
+        assert_eq!(
+            c.gate_bind_ips(),
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap()]
+        );
+        assert!(load_str(&format!("{}gate_bind = \"not-an-ip\"\n", base("bitcoin"))).is_err());
     }
 
     #[test]
