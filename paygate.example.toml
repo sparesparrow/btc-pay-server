@@ -11,7 +11,8 @@ allowed_origins = []
 [chain]
 network = "bitcoin"
 esplora_url = "https://mempool.space/api"
-min_confirmations = 0
+# 0 = unconfirmed payments count, but they can be replaced (RBF)
+min_confirmations = 1
 poll_seconds = 30
 
 [nextdns]

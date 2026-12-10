@@ -33,7 +33,8 @@ pub struct ChainConfig {
     pub network: String,
     #[serde(default = "default_esplora")]
     pub esplora_url: String,
-    #[serde(default)]
+    /// Default 1: an unconfirmed payment can be replaced via RBF.
+    #[serde(default = "default_min_confirmations")]
     pub min_confirmations: u32,
     #[serde(default = "default_poll")]
     pub poll_seconds: u64,
@@ -96,6 +97,9 @@ fn default_network() -> String {
 }
 fn default_esplora() -> String {
     "https://mempool.space/api".into()
+}
+fn default_min_confirmations() -> u32 {
+    1
 }
 fn default_poll() -> u64 {
     30
@@ -320,7 +324,7 @@ min_sats = 500
     fn defaults_apply() {
         let cfg = load_str(&one("abcdefghijkl", ADDR, "a.example")).unwrap();
         assert_eq!(cfg.chain.esplora_url, "https://mempool.space/api");
-        assert_eq!(cfg.chain.min_confirmations, 0);
+        assert_eq!(cfg.chain.min_confirmations, 1);
         assert_eq!(cfg.chain.poll_seconds, 30);
         assert_eq!(cfg.nextdns.profile, "e5837e");
         assert!(!cfg.nextdns.dry_run);
