@@ -1,12 +1,13 @@
 //! NextDNS API client: rewrites to the gate IP (or denylist pause) per client.
 //! The API key is only ever sent as the `X-Api-Key` header and never logged.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
-use crate::config::{Client, Config, Mode};
+use crate::config::{normalize_domain, Client, Config, Mode};
 
 pub struct NextDns {
     http: reqwest::Client,
@@ -21,6 +22,17 @@ struct Rewrite {
     id: String,
     name: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+struct DenyEntry {
+    id: String,
+    #[serde(default = "default_true")]
+    active: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -170,6 +182,56 @@ impl NextDns {
             .patch(self.url(&format!("/denylist/{domain}")))
             .header("X-Api-Key", &self.api_key)
             .json(&serde_json::json!({"active": active}))
+            .send()
+            .await?;
+        Self::check(resp).await.map(|_| ())
+    }
+
+    /// Makes sure every wanted denylist entry exists and has the wanted `active` state
+    /// (`(domain, active)`; blocked = active). Missing entries are created, entries
+    /// with a different state are patched, all other entries are left alone.
+    /// PATCH on a missing entry is a 404, hence the list first. Sends nothing in dry-run.
+    pub async fn ensure_denylist(&self, wanted: &[(String, bool)]) -> Result<()> {
+        if self.dry_run || wanted.is_empty() {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .get(self.url("/denylist"))
+            .header("X-Api-Key", &self.api_key)
+            .send()
+            .await?;
+        let body: Data<Vec<DenyEntry>> = Self::check(resp).await?.json().await?;
+        let existing: HashMap<String, bool> = body
+            .data
+            .into_iter()
+            .map(|e| (normalize_domain(&e.id), e.active))
+            .collect();
+        let mut errors: Vec<String> = Vec::new();
+        for (domain, active) in wanted {
+            let domain = normalize_domain(domain);
+            let res = match existing.get(&domain) {
+                None => self.create_denylist(&domain, *active).await,
+                Some(cur) if cur != active => self.patch_denylist(&domain, *active).await,
+                Some(_) => Ok(()),
+            };
+            if let Err(e) = res {
+                errors.push(format!("{domain}: {e:#}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!("denylist errors: {}", errors.join("; ")))
+        }
+    }
+
+    async fn create_denylist(&self, domain: &str, active: bool) -> Result<()> {
+        let resp = self
+            .http
+            .post(self.url("/denylist"))
+            .header("X-Api-Key", &self.api_key)
+            .json(&serde_json::json!({"id": domain, "active": active}))
             .send()
             .await?;
         Self::check(resp).await.map(|_| ())
@@ -374,5 +436,117 @@ mod tests {
             .await
             .unwrap();
         assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    fn denylist_get(entries: serde_json::Value) -> Mock {
+        Mock::given(method("GET"))
+            .and(path("/profiles/p1/denylist"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": entries})),
+            )
+    }
+
+    fn want(d: &str, active: bool) -> Vec<(String, bool)> {
+        vec![(d.to_string(), active)]
+    }
+
+    #[tokio::test]
+    async fn ensure_denylist_creates_only_missing_entries() {
+        let s = MockServer::start().await;
+        denylist_get(serde_json::json!([
+            {"id":"here.example","active":true},
+            {"id":"foreign.example","active":false}
+        ]))
+        .mount(&s)
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/profiles/p1/denylist"))
+            .and(body_json(
+                serde_json::json!({"id":"new.example","active":true}),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let w = vec![
+            ("here.example".to_string(), true),
+            ("New.Example".to_string(), true),
+        ];
+        nd(&s, false).ensure_denylist(&w).await.unwrap();
+        let reqs = s.received_requests().await.unwrap();
+        // GET + one POST; foreign.example and here.example untouched.
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+    }
+
+    #[tokio::test]
+    async fn ensure_denylist_creates_with_desired_active_state() {
+        let s = MockServer::start().await;
+        denylist_get(serde_json::json!([])).mount(&s).await;
+        Mock::given(method("POST"))
+            .and(path("/profiles/p1/denylist"))
+            .and(body_json(
+                serde_json::json!({"id":"a.example","active":false}),
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&s)
+            .await;
+        nd(&s, false)
+            .ensure_denylist(&want("a.example", false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_denylist_repairs_state_of_existing_entry() {
+        let s = MockServer::start().await;
+        denylist_get(serde_json::json!([
+            {"id":"a.example","active":false},
+            {"id":"b.example","active":true}
+        ]))
+        .mount(&s)
+        .await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/p1/denylist/a.example"))
+            .and(body_json(serde_json::json!({"active": true})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/p1/denylist/b.example"))
+            .and(body_json(serde_json::json!({"active": false})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s)
+            .await;
+        let w = vec![
+            ("a.example".to_string(), true),
+            ("b.example".to_string(), false),
+        ];
+        nd(&s, false).ensure_denylist(&w).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_denylist_dry_run_sends_nothing() {
+        let s = MockServer::start().await;
+        nd(&s, true)
+            .ensure_denylist(&want("a.example", true))
+            .await
+            .unwrap();
+        assert!(s.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ensure_denylist_list_failure_is_error() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&s)
+            .await;
+        assert!(nd(&s, false)
+            .ensure_denylist(&want("a.example", true))
+            .await
+            .is_err());
     }
 }

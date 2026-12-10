@@ -76,7 +76,10 @@ async fn failing_chain_exits_1_and_logs_nothing_sensitive() {
     let cfg = write_config(dir.path(), &s.uri(), &dir.path().join("a.db"));
     let (code, out) = tick(&cfg, &[]).await;
     assert_eq!(code, 1, "{out}");
-    assert_eq!(out.trim(), "credited=0 opened=0 closed=0 errors=1 kind=chain");
+    assert_eq!(
+        out.trim(),
+        "credited=0 opened=0 closed=0 errors=1 kind=chain"
+    );
     assert_clean(&out);
 }
 
