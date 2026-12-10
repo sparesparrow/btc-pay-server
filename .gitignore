@@ -1,1 +1,7 @@
 /target
+paygate.toml
+*.db
+.env
+ca.key
+*.key
+ca/

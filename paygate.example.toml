@@ -1,0 +1,33 @@
+# Copy to paygate.toml (git-ignored). Public addresses only.
+# NEXTDNS_API_KEY comes from the environment.
+
+listen = "0.0.0.0:8080"
+site_dir = "site"
+db_path = "paygate.db"
+# public_status_url = "https://gate.example"
+allowed_origins = []
+
+[chain]
+network = "bitcoin"
+esplora_url = "https://mempool.space/api"
+min_confirmations = 0
+poll_seconds = 30
+
+[nextdns]
+profile = "e5837e"
+dry_run = false
+# LAN or Tailscale IP of the gate.
+gate_ip = "192.168.1.10"
+
+[[clients]]
+# Random URL token: openssl rand -hex 8
+slug = "k7f3q9d2m4x8a1b6"
+label = "Test"
+# BIP84 test vector. Replace before real use.
+address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+domains = ["paygate-test.example"]
+mode = "rewrite_to_gate"
+price_sats_per_hour = 1000
+min_sats = 500
+# webhook = "https://hooks.example/paygate"
+# links = [{ title = "APK", url = "https://downloads.example/app.apk" }]

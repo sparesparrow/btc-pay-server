@@ -2,8 +2,12 @@
 name = "btc-pay-server"
 version = "0.2.0"
 edition = "2021"
-description = "Bitcoin paygate: pay (on-chain or Lightning) to open a time window and fire open/close triggers"
+description = "Bitcoin paygate: an on-chain payment to a client address opens a NextDNS time window"
 license = "MIT"
+
+[[bin]]
+name = "paygate"
+path = "src/main.rs"
 
 [dependencies]
 actix-web = "4"
@@ -21,4 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
-uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"
