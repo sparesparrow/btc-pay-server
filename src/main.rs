@@ -11,6 +11,7 @@ mod nextdns;
 mod onchain;
 #[allow(dead_code)]
 mod watcher;
+mod sitegen;
 
 use std::path::PathBuf;
 
@@ -105,6 +106,18 @@ fn main() {
     if cmd == "check-nextdns" {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         std::process::exit(rt.block_on(check_nextdns(&cfg)));
+    }
+    if cmd == "gen" {
+        match sitegen::generate(&cfg, &cfg.site_dir) {
+            Ok(()) => {
+                println!("site written to {}", cfg.site_dir.display());
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::exit(1);
+            }
+        }
     }
     eprintln!(
         "paygate {cmd}: config ok ({} client(s)); command not implemented yet",
