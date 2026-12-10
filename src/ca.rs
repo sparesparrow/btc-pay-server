@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, GeneralSubtree, IsCa,
-    KeyPair, KeyUsagePurpose, NameConstraints,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, GeneralSubtree, IsCa, KeyPair,
+    KeyUsagePurpose, NameConstraints,
 };
 use sha2::{Digest, Sha256};
 
@@ -77,7 +77,8 @@ pub fn export(dir: &Path) -> PathBuf {
 
 /// SHA-256 of the DER certificate, hex with colons.
 pub fn fingerprint(dir: &Path) -> Result<String> {
-    let pem = std::fs::read_to_string(export(dir)).context("ca.crt missing; run paygate ca init")?;
+    let pem =
+        std::fs::read_to_string(export(dir)).context("ca.crt missing; run paygate ca init")?;
     let der = rustls_pemfile::certs(&mut pem.as_bytes())
         .next()
         .context("no certificate in ca.crt")??;
@@ -103,7 +104,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init(dir.path(), &doms(&["a.example", "b.example"])).unwrap();
         let pem = std::fs::read_to_string(export(dir.path())).unwrap();
-        let der = rustls_pemfile::certs(&mut pem.as_bytes()).next().unwrap().unwrap();
+        let der = rustls_pemfile::certs(&mut pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
         let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).unwrap();
         let nc = cert
             .extensions()
@@ -129,7 +133,12 @@ mod tests {
         assert!(n.excluded_subtrees.is_none());
         assert!(cert.is_ca());
         assert_eq!(
-            cert.subject().iter_common_name().next().unwrap().as_str().unwrap(),
+            cert.subject()
+                .iter_common_name()
+                .next()
+                .unwrap()
+                .as_str()
+                .unwrap(),
             "Paygate local CA"
         );
         let days = (cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp())
@@ -142,7 +151,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         init(dir.path(), &doms(&["a.example"])).unwrap();
-        let mode = |f: &str| std::fs::metadata(dir.path().join(f)).unwrap().permissions().mode() & 0o777;
+        let mode = |f: &str| {
+            std::fs::metadata(dir.path().join(f))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
         assert_eq!(mode(KEY_FILE), 0o600);
         // Re-init over a file with a looser mode must tighten it again.
         std::fs::set_permissions(

@@ -23,13 +23,18 @@ pub struct Resolver {
 
 impl std::fmt::Debug for Resolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Resolver").field("domains", &self.domains).finish()
+        f.debug_struct("Resolver")
+            .field("domains", &self.domains)
+            .finish()
     }
 }
 
 impl Resolver {
     pub fn new(ca_dir: &Path, domains: Vec<String>) -> Result<Resolver> {
-        let domains: Vec<String> = domains.iter().map(|d| crate::config::normalize_domain(d)).collect();
+        let domains: Vec<String> = domains
+            .iter()
+            .map(|d| crate::config::normalize_domain(d))
+            .collect();
         let constrained: Vec<String> = std::fs::read_to_string(ca_dir.join(ca::DOMAINS_FILE))
             .context("ca.domains missing; run paygate ca init")?
             .lines()
@@ -39,7 +44,8 @@ impl Resolver {
         if let Some(d) = domains.iter().find(|d| !ca::is_permitted(&constrained, d)) {
             bail!("domain {d} is outside the CA name constraints: spusť paygate ca init a znovu nainstaluj ca.crt");
         }
-        let key_pem = std::fs::read_to_string(ca_dir.join(ca::KEY_FILE)).context("ca.key missing")?;
+        let key_pem =
+            std::fs::read_to_string(ca_dir.join(ca::KEY_FILE)).context("ca.key missing")?;
         let cert_pem = std::fs::read_to_string(ca::export(ca_dir)).context("ca.crt missing")?;
         let issuer = Issuer::from_ca_cert_pem(&cert_pem, KeyPair::from_pem(&key_pem)?)?;
         Ok(Resolver {
@@ -91,7 +97,10 @@ impl Resolver {
         let cert = params.signed_by(&key, &self.issuer)?;
         let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der)?;
-        Ok(Arc::new(CertifiedKey::new(vec![cert.der().clone()], signing)))
+        Ok(Arc::new(CertifiedKey::new(
+            vec![cert.der().clone()],
+            signing,
+        )))
     }
 }
 
@@ -119,8 +128,8 @@ pub fn server_config(resolver: Arc<Resolver>) -> rustls::ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::client::WebPkiServerVerifier;
     use rustls::client::danger::ServerCertVerifier;
+    use rustls::client::WebPkiServerVerifier;
     use rustls::pki_types::{ServerName, UnixTime};
     use rustls::RootCertStore;
 
@@ -134,7 +143,9 @@ mod tests {
         for c in rustls_pemfile::certs(&mut pem.as_bytes()) {
             roots.add(c.unwrap()).unwrap();
         }
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider()).build().unwrap()
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .unwrap()
     }
 
     fn verify(v: &WebPkiServerVerifier, ck: &CertifiedKey, name: &'static str) -> bool {
@@ -201,7 +212,8 @@ mod tests {
         let r = Resolver::new(dir.path(), doms(&["a.example"])).unwrap();
         let ck = r.certified_for("a.example").unwrap();
         let (_, c) = x509_parser::parse_x509_certificate(ck.cert[0].as_ref()).unwrap();
-        let days = (c.validity().not_after.timestamp() - c.validity().not_before.timestamp()) / 86400;
+        let days =
+            (c.validity().not_after.timestamp() - c.validity().not_before.timestamp()) / 86400;
         assert!((30..=32).contains(&days), "{days}");
         assert!(!c.is_ca());
     }

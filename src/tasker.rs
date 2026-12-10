@@ -36,8 +36,16 @@ pub fn project_xml(status_url: &str, page_url: &str, apps: &[String]) -> String 
         int_arg(5, 15),
         int_arg(6, 0),
     );
-    let home = format!("<Action sr=\"act1\" ve=\"7\"><code>3</code>{}{}</Action>", int_arg(0, 0), cond);
-    let browse = format!("<Action sr=\"act2\" ve=\"7\"><code>104</code>{}{}</Action>", str_arg(0, page_url), cond);
+    let home = format!(
+        "<Action sr=\"act1\" ve=\"7\"><code>3</code>{}{}</Action>",
+        int_arg(0, 0),
+        cond
+    );
+    let browse = format!(
+        "<Action sr=\"act2\" ve=\"7\"><code>104</code>{}{}</Action>",
+        str_arg(0, page_url),
+        cond
+    );
     let flash = format!(
         "<Action sr=\"act3\" ve=\"7\"><code>548</code>{}{}{}</Action>",
         str_arg(0, "Zaplať a odemkni"),
@@ -59,7 +67,10 @@ mod tests {
     use super::*;
 
     fn apps() -> Vec<String> {
-        vec!["com.google.android.youtube".into(), "com.example.other".into()]
+        vec![
+            "com.google.android.youtube".into(),
+            "com.example.other".into(),
+        ]
     }
     const S: &str = "http://192.168.1.10/api/status/abc123";
     const P: &str = "http://192.168.1.10/abc123/";
