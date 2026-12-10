@@ -70,8 +70,10 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
     let write = |p: &Path, s: &str| {
         std::fs::write(p, s).with_context(|| format!("cannot write {}", p.display()))
     };
-    write(&out.join("index.html"), INDEX_HTML)?;
-    write(&out.join("404.html"), NOT_FOUND_HTML)?;
+    // Inline CSS: 404.html is served at arbitrary depths and the site may live
+    // under a repo subpath (GitHub Pages), so no absolute asset URLs.
+    write(&out.join("index.html"), &INDEX_HTML.replace("{{STYLE}}", STYLE_CSS))?;
+    write(&out.join("404.html"), &NOT_FOUND_HTML.replace("{{STYLE}}", STYLE_CSS))?;
     write(&out.join("style.css"), STYLE_CSS)?;
     write(&out.join("status.js"), STATUS_JS)?;
     write(&out.join(".nojekyll"), "")?;
@@ -203,6 +205,19 @@ min_sats = 700
         let page = read(&dir.path().join("slugaaaaaaaa1/index.html"));
         assert!(page.contains("execCommand(\"copy\")"));
         assert!(page.contains("isSecureContext"));
+    }
+
+    #[test]
+    fn index_and_404_have_no_absolute_asset_paths() {
+        let out = tempfile::tempdir().unwrap();
+        generate(&cfg(), out.path()).unwrap();
+        for f in ["index.html", "404.html"] {
+            let h = read(&out.path().join(f));
+            assert!(!h.contains("href=\"/"), "{f} has absolute href");
+            assert!(!h.contains("src=\"/"), "{f} has absolute src");
+            assert!(h.contains("<style>"), "{f} lacks inline style");
+            assert!(!h.contains("{{"), "{f} has unreplaced placeholder");
+        }
     }
 
     #[test]

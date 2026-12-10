@@ -1,0 +1,22 @@
+[Unit]
+Description=BTC paygate (NextDNS rewrite gate)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/paygate.env
+ExecStart=/usr/local/bin/paygate serve --config /etc/paygate.toml
+WorkingDirectory=/var/lib/paygate
+# Port 80 (stránka klienta na doménách klientů) bez roota:
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=always
+RestartSec=5
+DynamicUser=yes
+StateDirectory=paygate
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
