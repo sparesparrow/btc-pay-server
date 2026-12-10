@@ -41,16 +41,60 @@ pub struct ChainConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawNextDns")]
 pub struct NextDnsConfig {
-    #[serde(default = "default_profile")]
     pub profile: String,
-    #[serde(default)]
     pub dry_run: bool,
-    /// LAN or Tailscale IP of the gate that serves the replacement page.
-    pub gate_ip: IpAddr,
-    /// Address the gate listens on for ports 80/443; defaults to `gate_ip` (set `0.0.0.0` for all interfaces).
-    #[serde(default)]
+    /// LAN and/or Tailscale IPs of the gate that serves the replacement page.
+    /// At least one, no duplicates; the first is the primary one (redirect targets).
+    pub gate_ips: Vec<IpAddr>,
+    /// Address(es) the gate listens on for ports 80/443; defaults to every `gate_ips` entry
+    /// (set `0.0.0.0` for all interfaces).
     pub gate_bind: Option<IpAddr>,
+}
+
+impl NextDnsConfig {
+    pub fn primary_gate_ip(&self) -> IpAddr {
+        self.gate_ips[0]
+    }
+}
+
+#[derive(Deserialize)]
+struct RawNextDns {
+    #[serde(default = "default_profile")]
+    profile: String,
+    #[serde(default)]
+    dry_run: bool,
+    /// Legacy single address, same as `gate_ips = [x]`.
+    gate_ip: Option<IpAddr>,
+    gate_ips: Option<Vec<IpAddr>>,
+    gate_bind: Option<IpAddr>,
+}
+
+impl TryFrom<RawNextDns> for NextDnsConfig {
+    type Error = String;
+    fn try_from(r: RawNextDns) -> Result<Self, String> {
+        let gate_ips = match (r.gate_ip, r.gate_ips) {
+            (Some(_), Some(_)) => return Err("set either gate_ip or gate_ips, not both".into()),
+            (Some(ip), None) => vec![ip],
+            (None, Some(v)) => v,
+            (None, None) => return Err("nextdns.gate_ips is required".into()),
+        };
+        if gate_ips.is_empty() {
+            return Err("gate_ips must contain at least one address".into());
+        }
+        for (i, ip) in gate_ips.iter().enumerate() {
+            if gate_ips[..i].contains(ip) {
+                return Err(format!("duplicate gate IP {ip}"));
+            }
+        }
+        Ok(NextDnsConfig {
+            profile: r.profile,
+            dry_run: r.dry_run,
+            gate_ips,
+            gate_bind: r.gate_bind,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -168,9 +212,12 @@ fn scan_private(v: &toml::Value) -> bool {
 }
 
 impl Config {
-    /// Interface for the gate's ports 80/443.
-    pub fn gate_bind_ip(&self) -> IpAddr {
-        self.nextdns.gate_bind.unwrap_or(self.nextdns.gate_ip)
+    /// Addresses for the gate's ports 80/443: `gate_bind` if set, otherwise every gate IP.
+    pub fn gate_bind_ips(&self) -> Vec<IpAddr> {
+        match self.nextdns.gate_bind {
+            Some(ip) => vec![ip],
+            None => self.nextdns.gate_ips.clone(),
+        }
     }
 
     pub fn load(path: &Path) -> Result<Config> {
@@ -303,15 +350,90 @@ min_sats = 500
     }
 
     #[test]
-    fn gate_binds_to_gate_ip_by_default() {
+    fn gate_binds_to_every_gate_ip_by_default() {
         let c = load_str(&base("bitcoin")).unwrap();
-        assert_eq!(c.gate_bind_ip(), "192.168.1.10".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            c.gate_bind_ips(),
+            vec!["192.168.1.10".parse::<IpAddr>().unwrap()]
+        );
     }
+
+    #[test]
+    fn gate_binds_to_all_lan_and_tailscale_ips() {
+        let t = base("bitcoin").replace(
+            "gate_ip = \"192.168.1.10\"",
+            "gate_ips = [\"192.168.1.10\", \"100.64.0.7\"]",
+        );
+        let c = load_str(&t).unwrap();
+        assert_eq!(
+            c.gate_bind_ips(),
+            vec![
+                "192.168.1.10".parse::<IpAddr>().unwrap(),
+                "100.64.0.7".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
     #[test]
     fn gate_bind_can_be_overridden_and_garbage_is_rejected() {
         let c = load_str(&format!("{}gate_bind = \"10.0.0.5\"\n", base("bitcoin"))).unwrap();
-        assert_eq!(c.gate_bind_ip(), "10.0.0.5".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            c.gate_bind_ips(),
+            vec!["10.0.0.5".parse::<IpAddr>().unwrap()]
+        );
         assert!(load_str(&format!("{}gate_bind = \"not-an-ip\"\n", base("bitcoin"))).is_err());
+    }
+
+    #[test]
+    fn loads_single_gate_ip_as_list() {
+        let cfg = load_str(&one(
+            "abcdefghijkl",
+            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            "a.example",
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.nextdns.gate_ips,
+            vec!["192.168.1.10".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn loads_gate_ips_with_primary_first() {
+        let t = one(
+            "abcdefghijkl",
+            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            "a.example",
+        )
+        .replace(
+            "gate_ip = \"192.168.1.10\"",
+            "gate_ips = [\"192.168.1.10\", \"100.64.0.7\"]",
+        );
+        let cfg = load_str(&t).unwrap();
+        assert_eq!(cfg.nextdns.gate_ips.len(), 2);
+        assert_eq!(cfg.nextdns.primary_gate_ip().to_string(), "192.168.1.10");
+    }
+
+    #[test]
+    fn rejects_empty_duplicate_or_both_gate_ips() {
+        let b = base("bitcoin");
+        let c = client(
+            "abcdefghijkl",
+            "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+            "a.example",
+        );
+        let empty = b.replace("gate_ip = \"192.168.1.10\"", "gate_ips = []") + &c;
+        assert!(err(&empty).contains("at least one"));
+        let dup = b.replace(
+            "gate_ip = \"192.168.1.10\"",
+            "gate_ips = [\"1.2.3.4\", \"1.2.3.4\"]",
+        ) + &c;
+        assert!(err(&dup).contains("duplicate gate IP"));
+        let both = b.replace(
+            "gate_ip = \"192.168.1.10\"",
+            "gate_ip = \"1.2.3.4\"\ngate_ips = [\"1.2.3.5\"]",
+        ) + &c;
+        assert!(err(&both).contains("not both"));
     }
 
     #[test]

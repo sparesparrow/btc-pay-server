@@ -18,7 +18,7 @@ Ze stránky můžou vést odkazy jinam (např. na stránku s APK pro PICO).
 - Náhradní stránka: brána poslouchá na portu 80 a pro doménu ze seznamu klienta vrátí jeho stránku.
 - Hlídač plateb: sleduje adresy všech klientů přes Esplora API (mempool.space), každou transakci připíše jen jednou.
 - Přepočet: `minuty = sats × 60 / price_sats_per_hour`, platby se sčítají (prodlužují okno).
-- NextDNS: zavřeno = rewrite `doména → gate_ip`; otevřeno = rewrite smazaný. Alternativně `denylist_pause`. Volitelně webhook (Tasker/Join).
+- NextDNS: zavřeno = rewrite `doména → každá IP z gate_ips`; otevřeno = rewrite smazaný. Alternativně `denylist_pause`. Volitelně webhook (Tasker/Join).
 - Stav (platby, okna) přežije restart.
 
 ## Mimo rozsah
@@ -53,7 +53,7 @@ Ze stránky můžou vést odkazy jinam (např. na stránku s APK pro PICO).
   bez okna spolehlivě **nefunguje**, ale stránka s adresou se spolehlivě zobrazí jen přes `http://` nebo přímý odkaz.
 - Rewrite je pro celý profil: když zaplatí klient A, doména se odemkne všem zařízením na profilu. Doména proto smí
   patřit jen jednomu klientovi na profil.
-- `gate_ip` musí být dosažitelná ze zařízení: LAN IP brány doma, nebo její Tailscale IP pro zařízení v tailnetu.
+- `gate_ips` (seznam) obsahuje adresy dosažitelné ze zařízení: LAN IP brány doma a/nebo její Tailscale IP pro zařízení v tailnetu. Víc adres = víc A záznamů téže domény; prohlížeč zkusí další, když první nejde (mimo domov to stojí timeout LAN adresy). Cizí síť se stejnou LAN adresou by mohla odpovědět místo brány – stránka klienta je veřejná, takže jde o nepohodlí, ne o únik. Předpoklad: NextDNS povolí víc rewritů téhož jména (ověřit v Task 9).
 
 ## Přístup k účtu NextDNS (runbook)
 
