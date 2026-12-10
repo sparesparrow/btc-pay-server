@@ -26,8 +26,23 @@
 </main>
 <script>
 document.getElementById("copy").addEventListener("click", function () {
-  var t = document.getElementById("addr").textContent, b = this;
-  if (navigator.clipboard) { navigator.clipboard.writeText(t).then(function () { b.textContent = "Zkopírováno"; }); }
+  var el = document.getElementById("addr"), t = el.textContent, b = this;
+  function done() { b.textContent = "Zkopírováno"; }
+  function fallback() {
+    // Plain http is not a secure context: navigator.clipboard is unavailable.
+    var ta = document.createElement("textarea");
+    ta.value = t; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, t.length);
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(ta);
+    if (ok) { done(); return; }
+    var r = document.createRange(); r.selectNodeContents(el);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    b.textContent = "Vyznačeno, zkopíruj ručně";
+  }
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t).then(done, fallback); }
+  else { fallback(); }
 });
 </script>
 <script>{{SCRIPT}}</script>
