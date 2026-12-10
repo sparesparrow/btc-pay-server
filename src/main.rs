@@ -1,4 +1,5 @@
 mod config;
+mod onchain;
 
 use anyhow::{bail, Result};
 use config::Config;
