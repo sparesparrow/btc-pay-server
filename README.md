@@ -36,6 +36,10 @@ prostředky. Workflow `pages.yml` se proto spouští jen ručně (`workflow_disp
 automaticky. Skutečná adresa z vlastní peněženky (nová, nepoužitá, žádný Trezor ani xpub) se vkládá
 až v Úloze 9 (nasazení), do `/etc/paygate.toml` na stroji s bránou.
 
+**Z adres klientů neutrácej s drobnými zpět na stejnou adresu.** Brána připisuje každý výstup na
+adresu klienta jako platbu, takže drobné vrácené na tutéž adresu by klientovi otevřely okno. Při
+utrácení z adresy klienta pošli drobné na jinou adresu peněženky (běžná peněženka to dělá sama).
+
 ## Přístup k NextDNS (runbook)
 
 1. Uživatel se sám přihlásí na `my.nextdns.io` (heslo nikdy nezadává Claude ani nikdo jiný).
