@@ -41,7 +41,7 @@ async fn status(state: web::Data<State>, slug: web::Path<String>) -> HttpRespons
 
 /// Base URL of the gate by IP, so the target is never a gated host.
 pub fn gate_base(cfg: &Config) -> String {
-    match cfg.nextdns.gate_ip {
+    match cfg.nextdns.primary_gate_ip() {
         std::net::IpAddr::V4(ip) => format!("http://{ip}"),
         std::net::IpAddr::V6(ip) => format!("http://[{ip}]"),
     }

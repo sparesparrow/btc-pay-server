@@ -147,9 +147,9 @@ impl Watcher {
         rep: &mut TickReport,
     ) {
         let open = row.open_until.is_some_and(|u| u > now);
-        let gate_ip = self.cfg.nextdns.gate_ip;
+        let gate_ips = self.cfg.nextdns.gate_ips.clone();
         if open && !row.applied {
-            match self.nextdns.apply(c, true, gate_ip).await {
+            match self.nextdns.apply(c, true, &gate_ips).await {
                 Ok(()) => {
                     if let Err(e) = self.ledger.set_applied(&c.slug, true) {
                         rep.errors.push(format!("ledger {}: {e:#}", c.slug));
@@ -161,7 +161,7 @@ impl Watcher {
                 Err(e) => rep.errors.push(format!("open {}: {e:#}", c.slug)),
             }
         } else if !open && row.applied {
-            match self.nextdns.apply(c, false, gate_ip).await {
+            match self.nextdns.apply(c, false, &gate_ips).await {
                 // On error applied stays true and the close is retried next tick.
                 Ok(()) => match self.ledger.set_applied(&c.slug, false) {
                     Ok(()) => rep.closed.push(c.slug.clone()),
@@ -182,7 +182,7 @@ impl Watcher {
                 return;
             }
         };
-        let gate_ip = self.cfg.nextdns.gate_ip;
+        let gate_ips = self.cfg.nextdns.gate_ips.clone();
         for c in &self.cfg.clients {
             let open = match rows.iter().find(|r| r.slug == c.slug) {
                 None => false,
@@ -194,7 +194,7 @@ impl Watcher {
                     open
                 }
             };
-            if let Err(e) = self.nextdns.apply(c, open, gate_ip).await {
+            if let Err(e) = self.nextdns.apply(c, open, &gate_ips).await {
                 rep.errors.push(format!("drift {}: {e:#}", c.slug));
             }
         }
@@ -721,5 +721,4 @@ min_sats = 500
         assert!(!applied(&e.ledger));
         assert!(e.ledger.status(SLUG, t0()).unwrap().open);
     }
-
 }

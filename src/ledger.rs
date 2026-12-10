@@ -226,10 +226,16 @@ mod tests {
     #[test]
     fn absurd_credit_is_capped_instead_of_panicking() {
         let (_d, l) = ledger();
-        let end = l.record_payment("c", &inc("a", 0), i64::MAX, t0()).unwrap().unwrap();
+        let end = l
+            .record_payment("c", &inc("a", 0), i64::MAX, t0())
+            .unwrap()
+            .unwrap();
         assert_eq!(end, t0() + Duration::minutes(MAX_CREDIT_MINUTES));
         // stacking on top of a capped window stays capped relative to the window end
-        let end2 = l.record_payment("c", &inc("b", 0), i64::MAX, t0()).unwrap().unwrap();
+        let end2 = l
+            .record_payment("c", &inc("b", 0), i64::MAX, t0())
+            .unwrap()
+            .unwrap();
         assert_eq!(end2, end + Duration::minutes(MAX_CREDIT_MINUTES));
     }
 
