@@ -5,3 +5,8 @@
 *.db-wal
 *.db-shm
 .env
+
+# local CA: ca.key must never leave the gate machine
+/ca/
+ca.key
+*.key

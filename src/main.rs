@@ -13,20 +13,27 @@ mod onchain;
 mod watcher;
 mod sitegen;
 mod http;
+mod ca;
+mod tls;
 
 use std::path::PathBuf;
 
 use config::Config;
 
 fn usage() -> ! {
-    eprintln!("usage: paygate gen | serve | check-nextdns [--config paygate.toml]");
+    eprintln!("usage: paygate gen | serve | check-nextdns | ca init | ca export [--config paygate.toml]");
     std::process::exit(64);
 }
 
 fn parse_args(args: &[String]) -> Option<(String, PathBuf)> {
-    let cmd = args.first()?.clone();
+    let mut cmd = args.first()?.clone();
+    let mut skip = 1;
+    if cmd == "ca" {
+        cmd = format!("ca {}", args.get(1)?);
+        skip = 2;
+    }
     let mut path = PathBuf::from("paygate.toml");
-    let mut rest = args[1..].iter();
+    let mut rest = args[skip..].iter();
     while let Some(a) = rest.next() {
         match a.as_str() {
             "--config" => path = PathBuf::from(rest.next()?),
@@ -148,6 +155,31 @@ async fn serve(cfg: Config) -> i32 {
             return 1;
         }
     }
+    // HTTPS on 443 with certificates from the local CA; skipped when no CA exists.
+    if ca::export(&cfg.ca_dir).exists() {
+        let domains: Vec<String> = cfg.clients.iter().flat_map(|c| c.domains.clone()).collect();
+        match tls::Resolver::new(&cfg.ca_dir, domains) {
+            Ok(r) => {
+                let tls_cfg = tls::server_config(Arc::new(r));
+                server = match server.bind_rustls_0_23("0.0.0.0:443", tls_cfg) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: cannot listen on 0.0.0.0:443: {e}");
+                        return 1;
+                    }
+                };
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                return 1;
+            }
+        }
+    } else {
+        log::warn!(
+            "{} not found: HTTPS (443) disabled; run `paygate ca init` to enable it",
+            ca::export(&cfg.ca_dir).display()
+        );
+    }
     match server.run().await {
         Ok(()) => 0,
         Err(e) => {
@@ -163,7 +195,7 @@ fn main() {
     let Some((cmd, path)) = parse_args(&args) else {
         usage()
     };
-    if !matches!(cmd.as_str(), "gen" | "serve" | "check-nextdns") {
+    if !matches!(cmd.as_str(), "gen" | "serve" | "check-nextdns" | "ca init" | "ca export") {
         usage();
     }
     let cfg = match Config::load(&path) {
@@ -176,6 +208,35 @@ fn main() {
     if cmd == "check-nextdns" {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         std::process::exit(rt.block_on(check_nextdns(&cfg)));
+    }
+    if cmd == "ca init" {
+        let domains: Vec<String> = cfg.clients.iter().flat_map(|c| c.domains.clone()).collect();
+        match ca::init(&cfg.ca_dir, &domains) {
+            Ok(()) => {
+                println!("CA written to {} (ca.key stays on this machine)", cfg.ca_dir.display());
+                println!("install {} on your devices", ca::export(&cfg.ca_dir).display());
+                if let Ok(fp) = ca::fingerprint(&cfg.ca_dir) {
+                    println!("SHA-256 fingerprint: {fp}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if cmd == "ca export" {
+        let p = ca::export(&cfg.ca_dir);
+        if !p.exists() {
+            eprintln!("error: {} missing; run paygate ca init", p.display());
+            std::process::exit(1);
+        }
+        println!("{}", p.display());
+        if let Ok(fp) = ca::fingerprint(&cfg.ca_dir) {
+            eprintln!("SHA-256 fingerprint: {fp}");
+        }
+        std::process::exit(0);
     }
     if cmd == "gen" {
         match sitegen::generate(&cfg, &cfg.site_dir) {

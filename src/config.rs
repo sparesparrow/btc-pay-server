@@ -14,6 +14,9 @@ pub struct Config {
     pub site_dir: PathBuf,
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
+    /// Directory with the local CA (`ca.key`, `ca.crt`); the key stays on this machine.
+    #[serde(default = "default_ca_dir")]
+    pub ca_dir: PathBuf,
     #[serde(default)]
     pub public_status_url: Option<String>,
     #[serde(default)]
@@ -81,6 +84,9 @@ fn default_listen() -> String {
 }
 fn default_site_dir() -> PathBuf {
     "site".into()
+}
+fn default_ca_dir() -> PathBuf {
+    "ca".into()
 }
 fn default_db_path() -> PathBuf {
     "paygate.db".into()
