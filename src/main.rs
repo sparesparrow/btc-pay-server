@@ -1,6 +1,7 @@
 mod config;
 mod credit;
 mod ledger;
+mod nextdns;
 mod onchain;
 
 use anyhow::{bail, Result};
@@ -33,7 +34,8 @@ fn parse_args(args: &[String], env: config::Env) -> Result<(Cmd, PathBuf)> {
     Ok((cmd, path.into()))
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     env_logger::init();
     let env = |k: &str| std::env::var(k).ok();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,9 +43,19 @@ fn main() -> Result<()> {
     let cfg = Config::load(&path)?;
     match cmd {
         Cmd::Gen => bail!("gen: not implemented yet (plan task 6)"),
-        Cmd::Serve | Cmd::CheckNextdns => {
+        Cmd::CheckNextdns => {
+            let key = Config::nextdns_api_key(&env)?;
+            let nd = nextdns::NextDns::new(key, cfg.nextdns.profile.clone(), "https://api.nextdns.io".into(), false);
+            let (lines, ok) = nextdns::check_report(&nd.profiles().await?, &cfg.nextdns.profile);
+            lines.iter().for_each(|l| println!("{l}"));
+            if !ok {
+                std::process::exit(2);
+            }
+            Ok(())
+        }
+        Cmd::Serve => {
             Config::nextdns_api_key(&env)?; // fail fast, before any network or port use
-            bail!("{cmd:?}: not implemented yet ({} clients loaded)", cfg.clients.len())
+            bail!("serve: not implemented yet ({} clients loaded)", cfg.clients.len())
         }
     }
 }
