@@ -49,6 +49,19 @@ utrácení z adresy klienta pošli drobné na jinou adresu peněženky (běžná
 3. Jednodušší varianta: klíč hlavního účtu (vidí všechny profily a umí všechno).
 4. Klíč jde do `NEXTDNS_API_KEY` na stroji s backendem (systemd `EnvironmentFile`, mód 600).
 
+### Rychlá kontrola logů (agent)
+
+`scripts/nextdns_logs.py` jen čte (`GET /profiles/e5837e/logs`), klíč bere z `NEXTDNS_API_KEY`, nic dalšího nepotřebuje.
+Je zaregistrovaný v `.mcp.json` jako MCP server `nextdns-logs` (nástroje `nextdns_logs_summary`, `nextdns_logs_search`)
+a v Claude Code jako skill `/nextdns-logs [hodiny] [doména]`. Z příkazové řádky:
+
+```bash
+python3 -I scripts/nextdns_logs.py summary --hours 6 --baseline-hours 24   # hazard, allowlist, obcházení DNS, platby, nové domény
+python3 -I scripts/nextdns_logs.py search --hours 6 --domain tipsport
+```
+
+Repozitář je veřejný: výstupy logů necommituj a nespouštěj to v GitHub Actions (artefakty i souhrny by byly veřejné).
+
 ## Nasazení na domácím stroji (systemd)
 
 ```
