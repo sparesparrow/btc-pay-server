@@ -199,7 +199,7 @@ fn main() {
     let Some((cmd, path)) = parse_args(&args) else {
         usage()
     };
-    if !matches!(cmd.as_str(), "gen" | "serve" | "check-nextdns" | "ca init" | "ca export") {
+    if !matches!(cmd.as_str(), "gen" | "serve" | "check-nextdns" | "ca init" | "ca export" | "tasker") {
         usage();
     }
     let cfg = match Config::load(&path) {
