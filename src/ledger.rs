@@ -79,15 +79,49 @@ impl Ledger {
             .optional()?
             .flatten();
         let base = ts(current)?.map_or(now, |u| u.max(now));
+        if minutes <= 0 {
+            // Below the minimum: recorded (never credited later), window unchanged.
+            tx.commit()?;
+            return Ok(Some(base));
+        }
         let end = base + Duration::minutes(minutes);
-        // A new credit means the gate state must be re-applied (applied = 0).
+        // `applied` mirrors NextDNS and only the watcher changes it (`set_applied`).
         tx.execute(
             "INSERT INTO windows(slug, open_until, applied) VALUES (?1,?2,0)
-             ON CONFLICT(slug) DO UPDATE SET open_until = ?2, applied = 0",
+             ON CONFLICT(slug) DO UPDATE SET open_until = ?2",
             params![slug, end.timestamp()],
         )?;
         tx.commit()?;
         Ok(Some(end))
+    }
+
+    /// True once the client has a row (after `baseline` or a credited payment).
+    pub fn is_known(&self, slug: &str) -> Result<bool> {
+        let n: i64 = self.conn()?.query_row(
+            "SELECT COUNT(*) FROM windows WHERE slug = ?1",
+            [slug],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// First sight of a client: records every visible txid with 0 minutes so that
+    /// history (a reused address, a deleted DB) is never credited. Keeps an existing window.
+    pub fn baseline(&self, slug: &str, incs: &[Incoming], now: DateTime<Utc>) -> Result<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO windows(slug, open_until, applied) VALUES (?1, NULL, 0)",
+            [slug],
+        )?;
+        for inc in incs {
+            tx.execute(
+                "INSERT OR IGNORE INTO payments(slug, txid, sats, minutes, at) VALUES (?1,?2,?3,0,?4)",
+                params![slug, inc.txid, inc.sats as i64, now.timestamp()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn windows(&self) -> Result<Vec<WindowRow>> {
@@ -123,10 +157,11 @@ impl Ledger {
         Ok(())
     }
 
-    /// Clears the window only if it has really expired; returns whether it did.
-    pub fn close_if_expired(&self, slug: &str, now: DateTime<Utc>) -> Result<bool> {
+    /// Clears the window only if it has really expired (an extension wins); returns
+    /// whether it did. Leaves `applied` alone: NextDNS stays open until the watcher closes it.
+    pub fn expire(&self, slug: &str, now: DateTime<Utc>) -> Result<bool> {
         let n = self.conn()?.execute(
-            "UPDATE windows SET open_until = NULL, applied = 0
+            "UPDATE windows SET open_until = NULL
              WHERE slug = ?1 AND open_until IS NOT NULL AND open_until <= ?2",
             params![slug, now.timestamp()],
         )?;
@@ -207,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn close_if_expired_respects_extension() {
+    fn expire_respects_extension() {
         let (_d, l) = ledger();
         l.record_payment("c", &inc("a", 0), 60, t0()).unwrap();
         l.set_applied("c", true).unwrap();
@@ -215,13 +250,100 @@ mod tests {
         // extended just before closing
         l.record_payment("c", &inc("b", 0), 60, t0() + Duration::minutes(59))
             .unwrap();
-        assert!(!l.close_if_expired("c", at_end).unwrap());
+        assert!(!l.expire("c", at_end).unwrap());
         assert!(l.status("c", at_end).unwrap().open);
         let end = t0() + Duration::minutes(120);
-        assert!(l.close_if_expired("c", end).unwrap());
+        assert!(l.expire("c", end).unwrap());
+        assert!(!l.expire("c", end).unwrap(), "already closed");
         let s = l.status("c", end).unwrap();
         assert!(!s.open);
         assert_eq!(s.open_until, None);
+        // applied mirrors NextDNS: still open there until the watcher applies the close
+        assert!(l.windows().unwrap()[0].applied);
+    }
+
+    #[test]
+    fn record_payment_never_touches_applied() {
+        let (_d, l) = ledger();
+        l.record_payment("c", &inc("a", 0), 60, t0()).unwrap();
+        l.set_applied("c", true).unwrap();
+        l.record_payment("c", &inc("b", 0), 60, t0()).unwrap();
+        assert!(
+            l.windows().unwrap()[0].applied,
+            "extension needs no re-apply"
+        );
+        // expired, close not applied yet: a payment keeps NextDNS open (no flap)
+        let late = t0() + Duration::minutes(300);
+        assert!(l.expire("c", late).unwrap());
+        l.record_payment("c", &inc("x", 0), 60, late).unwrap();
+        let w = &l.windows().unwrap()[0];
+        assert_eq!(
+            (w.open_until, w.applied),
+            (Some(late + Duration::minutes(60)), true)
+        );
+        // after a successful close a new payment must be applied again
+        assert!(l.expire("c", late + Duration::minutes(60)).unwrap());
+        l.set_applied("c", false).unwrap();
+        l.record_payment("c", &inc("y", 0), 60, late + Duration::minutes(61))
+            .unwrap();
         assert!(!l.windows().unwrap()[0].applied);
+    }
+
+    #[test]
+    fn below_minimum_is_recorded_but_does_not_open() {
+        let (_d, l) = ledger();
+        assert!(l
+            .record_payment("c", &inc("a", 0), 0, t0())
+            .unwrap()
+            .is_some());
+        assert!(!l.status("c", t0()).unwrap().open);
+        assert_eq!(l.record_payment("c", &inc("a", 1), 60, t0()).unwrap(), None);
+    }
+
+    #[test]
+    fn baseline_txids_never_credited() {
+        let (_d, l) = ledger();
+        assert!(!l.is_known("c").unwrap());
+        l.baseline("c", &[inc("old1", 100), inc("old2", 0)], t0())
+            .unwrap();
+        assert!(l.is_known("c").unwrap());
+        assert!(!l.is_known("other").unwrap());
+        assert_eq!(
+            l.windows().unwrap(),
+            vec![WindowRow {
+                slug: "c".into(),
+                open_until: None,
+                applied: false
+            }]
+        );
+        assert_eq!(
+            l.record_payment("c", &inc("old1", 101), 60, t0()).unwrap(),
+            None
+        );
+        assert_eq!(
+            l.record_payment("c", &inc("old2", 1), 60, t0()).unwrap(),
+            None
+        );
+        assert!(!l.status("c", t0()).unwrap().open);
+        assert_eq!(
+            l.record_payment("c", &inc("new", 0), 60, t0()).unwrap(),
+            Some(t0() + Duration::minutes(60))
+        );
+    }
+
+    #[test]
+    fn baseline_keeps_an_open_window() {
+        let (_d, l) = ledger();
+        l.baseline("c", &[], t0()).unwrap();
+        assert!(l.is_known("c").unwrap());
+        l.record_payment("c", &inc("a", 0), 60, t0()).unwrap();
+        l.set_applied("c", true).unwrap();
+        l.baseline("c", &[inc("a", 1), inc("z", 1)], t0()).unwrap();
+        let w = &l.windows().unwrap()[0];
+        assert_eq!(
+            (w.open_until, w.applied),
+            (Some(t0() + Duration::minutes(60)), true)
+        );
+        assert_eq!(l.record_payment("c", &inc("z", 2), 60, t0()).unwrap(), None);
     }
 }
