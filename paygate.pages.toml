@@ -1,0 +1,31 @@
+# PŘÍKLAD / ZÁSTUPNÁ KONFIGURACE pro GitHub Pages. NEPOUŽÍVAT V ÉTERU.
+# Adresa níže je veřejně známá testovací adresa BIP84; kdokoli z ní může peníze
+# odeslat. Workflow pages.yml je proto spouštěn jen ručně (workflow_dispatch).
+# Skutečnou adresu z vlastní peněženky sem vlož až v Úloze 9 (nasazení).
+# Žádná tajemství: NEXTDNS_API_KEY se sem nikdy nedává.
+
+listen = "0.0.0.0:8080"
+site_dir = "site"
+db_path = "paygate.db"
+allowed_origins = []
+
+[chain]
+network = "bitcoin"
+esplora_url = "https://mempool.space/api"
+min_confirmations = 0
+poll_seconds = 30
+
+[nextdns]
+profile = "e5837e"
+gate_ip = "192.168.1.10"
+dry_run = true
+
+[[clients]]
+slug = "k7f3q9x2m4aa"
+label = "Test"
+address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+domains = ["paygate-test.example"]
+mode = "rewrite_to_gate"
+price_sats_per_hour = 1000
+min_sats = 500
+links = []

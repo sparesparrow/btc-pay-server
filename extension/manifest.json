@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Paygate",
+  "version": "0.1.0",
+  "description": "Redirects gated domains to the payment page while the paygate window is closed.",
+  "permissions": ["declarativeNetRequest", "storage", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "optional_host_permissions": [],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "browser_specific_settings": {
+    "gecko": { "id": "paygate@example.invalid", "strict_min_version": "128.0" }
+  }
+}

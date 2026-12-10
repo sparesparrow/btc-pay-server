@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{{LABEL}} – platba</title>
+<style>{{STYLE}}</style>
+</head>
+<body>
+<main>
+<h1>{{LABEL}}</h1>
+<p id="status" class="card" hidden data-status-url="{{STATUS_URL}}" data-slug="{{SLUG}}"></p>
+<section class="card">
+<p class="muted">Bitcoinová adresa</p>
+<code class="addr" id="addr">{{ADDRESS}}</code>
+<button type="button" id="copy">Kopírovat adresu</button>
+<a class="btn" href="{{URI}}">Otevřít v peněžence</a>
+<div class="qr" role="img" aria-label="QR kód s bitcoinovou adresou">{{QR}}</div>
+</section>
+<section class="card">
+<p>{{PRICE}} sats = 1 hodina, minimum {{MIN}} sats</p>
+<p class="muted">Okno se otevře po zachycení platby, obvykle do minuty.</p>
+</section>
+{{LINKS}}
+</main>
+<script>
+document.getElementById("copy").addEventListener("click", function () {
+  var el = document.getElementById("addr"), t = el.textContent, b = this;
+  function done() { b.textContent = "Zkopírováno"; }
+  function fallback() {
+    // Plain http is not a secure context: navigator.clipboard is unavailable.
+    var ta = document.createElement("textarea");
+    ta.value = t; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0, t.length);
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) {}
+    document.body.removeChild(ta);
+    if (ok) { done(); return; }
+    var r = document.createRange(); r.selectNodeContents(el);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    b.textContent = "Vyznačeno, zkopíruj ručně";
+  }
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t).then(done, fallback); }
+  else { fallback(); }
+});
+</script>
+<script>{{SCRIPT}}</script>
+</body>
+</html>
