@@ -11,3 +11,7 @@
 ca.key
 *.key
 /site
+
+ui/node_modules/
+ui/dist/
+ui/bundle.html
