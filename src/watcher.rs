@@ -1,6 +1,7 @@
 //! Payment watcher: credits confirmed payments, then reconciles NextDNS with the windows.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,12 +21,16 @@ pub struct TickReport {
     pub errors: Vec<String>,
 }
 
+/// Every this many ticks, settled clients are re-applied to NextDNS to undo manual edits.
+const DRIFT_EVERY: u64 = 20;
+
 pub struct Watcher {
     cfg: Arc<Config>,
     chain: Arc<dyn ChainSource>,
     ledger: Arc<Ledger>,
     nextdns: Arc<NextDns>,
     http: reqwest::Client,
+    ticks: AtomicU64,
 }
 
 impl Watcher {
@@ -45,6 +50,7 @@ impl Watcher {
             ledger,
             nextdns,
             http,
+            ticks: AtomicU64::new(0),
         }
     }
 
@@ -56,6 +62,9 @@ impl Watcher {
             self.credit_client(c, now, &mut rep).await;
         }
         self.reconcile(now, &mut rep).await;
+        if (self.ticks.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(DRIFT_EVERY) {
+            self.repair_drift(now, &mut rep).await;
+        }
         for e in &rep.errors {
             log::error!("{e}");
         }
@@ -159,6 +168,34 @@ impl Watcher {
                     Err(e) => rep.errors.push(format!("ledger {}: {e:#}", c.slug)),
                 },
                 Err(e) => rep.errors.push(format!("close {}: {e:#}", c.slug)),
+            }
+        }
+    }
+
+    /// Idempotently re-apply the state of every settled client (no row = closed,
+    /// or `open == applied`). Pending changes are left to `reconcile_one`.
+    async fn repair_drift(&self, now: DateTime<Utc>, rep: &mut TickReport) {
+        let rows = match self.ledger.windows() {
+            Ok(r) => r,
+            Err(e) => {
+                rep.errors.push(format!("ledger windows: {e:#}"));
+                return;
+            }
+        };
+        let gate_ip = self.cfg.nextdns.gate_ip;
+        for c in &self.cfg.clients {
+            let open = match rows.iter().find(|r| r.slug == c.slug) {
+                None => false,
+                Some(r) => {
+                    let open = r.open_until.is_some_and(|u| u > now);
+                    if open != r.applied {
+                        continue;
+                    }
+                    open
+                }
+            };
+            if let Err(e) = self.nextdns.apply(c, open, gate_ip).await {
+                rep.errors.push(format!("drift {}: {e:#}", c.slug));
             }
         }
     }
@@ -613,4 +650,76 @@ min_sats = 500
         e.chain.set(vec![inc("tx1", 1000, 1)]);
         e.w.tick(t0()).await;
     }
+
+    fn posts(reqs: &[Request]) -> usize {
+        reqs.iter().filter(|r| r.method.as_str() == "POST").count()
+    }
+
+    #[tokio::test]
+    async fn drift_is_repaired() {
+        // Closed client; someone deletes the gate rewrite by hand in NextDNS.
+        let e = env(0, None).await;
+        e.server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/profiles/p1/rewrites"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .mount(&e.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/profiles/p1/rewrites"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&e.server)
+            .await;
+        for i in 0..19 {
+            let rep = e.w.tick(t0() + Dur::seconds(30 * i)).await;
+            assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        }
+        assert_eq!(posts(&e.server.received_requests().await.unwrap()), 0);
+        let rep = e.w.tick(t0() + Dur::seconds(30 * 19)).await;
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        assert_eq!(posts(&e.server.received_requests().await.unwrap()), 1);
+    }
+
+    #[tokio::test]
+    async fn drift_repair_removes_rewrite_added_during_open_window() {
+        let e = env(0, None).await;
+        Mock::given(method("DELETE"))
+            .and(path("/profiles/p1/rewrites/r1"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&e.server)
+            .await;
+        e.chain.set(vec![inc("tx1", 10_000, 1)]); // 10 hours
+        e.w.tick(t0()).await;
+        assert!(applied(&e.ledger));
+        // Someone re-adds the gate rewrite by hand while the window is open.
+        rewrites_once(&e.server).await;
+        for i in 1..20 {
+            e.w.tick(t0() + Dur::seconds(30 * i)).await;
+        }
+        let reqs = e.server.received_requests().await.unwrap();
+        let deletes = reqs.iter().filter(|r| r.method.as_str() == "DELETE");
+        assert_eq!(deletes.count(), 2);
+        assert!(applied(&e.ledger));
+    }
+
+    #[tokio::test]
+    async fn drift_repair_leaves_pending_windows_to_reconcile() {
+        // Open window whose NextDNS change keeps failing: drift repair must not close it.
+        let e = env(0, None).await;
+        e.server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/profiles/p1/rewrites"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&e.server)
+            .await;
+        e.chain.set(vec![inc("tx1", 10_000, 1)]);
+        for i in 0..20 {
+            e.w.tick(t0() + Dur::seconds(30 * i)).await;
+        }
+        assert_eq!(posts(&e.server.received_requests().await.unwrap()), 0);
+        assert!(!applied(&e.ledger));
+        assert!(e.ledger.status(SLUG, t0()).unwrap().open);
+    }
+
 }
