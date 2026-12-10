@@ -7,6 +7,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::onchain::Incoming;
 
+/// Upper bound for a single credit (10 years); keeps date arithmetic from overflowing.
+pub const MAX_CREDIT_MINUTES: i64 = 10 * 525_600;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowRow {
     pub slug: String,
@@ -61,6 +64,7 @@ impl Ledger {
         minutes: i64,
         now: DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>> {
+        let minutes = minutes.min(MAX_CREDIT_MINUTES);
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         let inserted = tx.execute(
@@ -217,6 +221,16 @@ mod tests {
         assert_eq!(second, None);
         let s = l.status("c", t0()).unwrap();
         assert_eq!(s.open_until, Some(t0() + Duration::minutes(60)));
+    }
+
+    #[test]
+    fn absurd_credit_is_capped_instead_of_panicking() {
+        let (_d, l) = ledger();
+        let end = l.record_payment("c", &inc("a", 0), i64::MAX, t0()).unwrap().unwrap();
+        assert_eq!(end, t0() + Duration::minutes(MAX_CREDIT_MINUTES));
+        // stacking on top of a capped window stays capped relative to the window end
+        let end2 = l.record_payment("c", &inc("b", 0), i64::MAX, t0()).unwrap().unwrap();
+        assert_eq!(end2, end + Duration::minutes(MAX_CREDIT_MINUTES));
     }
 
     #[test]
