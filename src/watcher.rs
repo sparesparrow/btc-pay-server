@@ -70,16 +70,29 @@ impl Watcher {
                 return;
             }
         };
+        // First sight (no row in the DB): everything visible now is history, never credited.
+        match self.ledger.is_known(&c.slug) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(e) = self.ledger.baseline(&c.slug, &incoming, now) {
+                    rep.errors.push(format!("ledger {}: {e:#}", c.slug));
+                }
+                return;
+            }
+            Err(e) => {
+                rep.errors.push(format!("ledger {}: {e:#}", c.slug));
+                return;
+            }
+        }
         for inc in incoming {
             if inc.confirmations < self.cfg.chain.min_confirmations {
                 continue;
             }
+            // Below min_sats: recorded with 0 minutes, does not open a window.
             let minutes = minutes_for(inc.sats, c.price_sats_per_hour, c.min_sats);
-            if minutes <= 0 {
-                continue;
-            }
             match self.ledger.record_payment(&c.slug, &inc, minutes, now) {
-                Ok(Some(_)) => rep.credited.push((c.slug.clone(), inc.txid.clone())),
+                Ok(Some(_)) if minutes > 0 => rep.credited.push((c.slug.clone(), inc.txid.clone())),
+                Ok(Some(_)) => {}
                 Ok(None) => {}
                 Err(e) => rep.errors.push(format!("ledger {}: {e:#}", c.slug)),
             }
@@ -100,10 +113,19 @@ impl Watcher {
             .iter()
             .map(|c| (c.slug.as_str(), c))
             .collect();
-        for row in rows {
+        for mut row in rows {
             let Some(client) = by_slug.get(row.slug.as_str()) else {
                 continue;
             };
+            // Same thread as crediting, so no payment can land between expire and close.
+            match self.ledger.expire(&row.slug, now) {
+                Ok(true) => row.open_until = None,
+                Ok(false) => {}
+                Err(e) => {
+                    rep.errors.push(format!("ledger {}: {e:#}", row.slug));
+                    continue;
+                }
+            }
             self.reconcile_one(client, &row, now, rep).await;
         }
     }
@@ -131,14 +153,9 @@ impl Watcher {
             }
         } else if !open && row.applied {
             match self.nextdns.apply(c, false, gate_ip).await {
-                Ok(()) => match self.ledger.close_if_expired(&c.slug, now) {
-                    Ok(true) => rep.closed.push(c.slug.clone()),
-                    // Extended while closing: NextDNS is closed now, so reopen next tick.
-                    Ok(false) => {
-                        if let Err(e) = self.ledger.set_applied(&c.slug, false) {
-                            rep.errors.push(format!("ledger {}: {e:#}", c.slug));
-                        }
-                    }
+                // On error applied stays true and the close is retried next tick.
+                Ok(()) => match self.ledger.set_applied(&c.slug, false) {
+                    Ok(()) => rep.closed.push(c.slug.clone()),
                     Err(e) => rep.errors.push(format!("ledger {}: {e:#}", c.slug)),
                 },
                 Err(e) => rep.errors.push(format!("close {}: {e:#}", c.slug)),
@@ -272,6 +289,8 @@ min_sats = 500
         let db = dir.path().join("t.db");
         let chain = Arc::new(FakeChain::default());
         let ledger = Arc::new(Ledger::open(&db).unwrap());
+        // Client already seen once with an empty address history.
+        ledger.baseline(SLUG, &[], t0()).unwrap();
         let nd = Arc::new(NextDns::new(
             "test-key".into(),
             "p1".into(),
@@ -349,7 +368,8 @@ min_sats = 500
         e.chain.set(vec![inc("tx1", 499, 1)]);
         let rep = e.w.tick(t0()).await;
         assert!(rep.credited.is_empty() && rep.opened.is_empty());
-        assert!(e.ledger.windows().unwrap().is_empty());
+        assert!(!e.ledger.status(SLUG, t0()).unwrap().open);
+        assert!(!applied(&e.ledger));
     }
 
     #[tokio::test]
@@ -447,6 +467,7 @@ min_sats = 500
             .await;
         let dir = tempfile::tempdir().unwrap();
         let ledger = Arc::new(Ledger::open(&dir.path().join("t.db")).unwrap());
+        ledger.baseline(SLUG, &[], t0()).unwrap();
         let chain = Arc::new(FakeChain::default());
         chain.set(vec![inc("tx1", 1000, 1)]);
         let toml = format!(
@@ -479,7 +500,7 @@ min_sats = 500
         let rep = e.w.tick(t0()).await;
         assert!(rep.credited.is_empty());
         assert_eq!(rep.errors.len(), 1);
-        assert!(e.ledger.windows().unwrap().is_empty());
+        assert!(!e.ledger.status(SLUG, t0()).unwrap().open);
     }
 
     /// Credits a second payment while the close request is in flight.
@@ -513,15 +534,54 @@ min_sats = 500
             .await;
         e.chain.set(vec![inc("tx1", 1000, 1)]);
         e.w.tick(t0()).await;
-        // Closing tick: payment lands mid-close, window must not be cleared.
+        // Closing tick: payment lands mid-close. NextDNS ends up closed, the window is open.
         let rep = e.w.tick(later).await;
-        assert!(rep.closed.is_empty());
+        assert_eq!(rep.closed, vec![SLUG.to_string()]);
         assert!(!applied(&e.ledger));
         assert!(e.ledger.status(SLUG, later).unwrap().open);
         // Next tick re-applies open (DELETE called again).
         let rep = e.w.tick(later + Dur::seconds(30)).await;
         assert_eq!(rep.opened, vec![SLUG.to_string()]);
         assert!(applied(&e.ledger));
+    }
+
+    #[tokio::test]
+    async fn first_sight_baselines_history() {
+        let server = MockServer::start().await;
+        rewrites_once(&server).await;
+        delete_ok(&server, 204).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(&dir.path().join("t.db")).unwrap());
+        let chain = Arc::new(FakeChain::default());
+        chain.set(vec![
+            inc("old1", 5000, 10),
+            inc("old2", 5000, 3),
+            inc("old3", 5000, 0),
+        ]);
+        let nd = Arc::new(NextDns::new(
+            "test-key".into(),
+            "p1".into(),
+            server.uri(),
+            false,
+        ));
+        let w = Watcher::new(cfg("", 0, None), chain.clone(), ledger.clone(), nd);
+        let rep = w.tick(t0()).await;
+        assert!(rep.credited.is_empty() && rep.opened.is_empty(), "{rep:?}");
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        assert!(!ledger.status(SLUG, t0()).unwrap().open);
+        // old txs confirming later still credit nothing; a new tx does
+        chain.set(vec![
+            inc("old1", 5000, 11),
+            inc("old2", 5000, 4),
+            inc("old3", 5000, 1),
+            inc("new", 1000, 1),
+        ]);
+        let rep = w.tick(t0() + Dur::seconds(30)).await;
+        assert_eq!(rep.credited, vec![(SLUG.to_string(), "new".to_string())]);
+        assert_eq!(
+            ledger.status(SLUG, t0()).unwrap().open_until,
+            Some(t0() + Dur::seconds(30) + Dur::minutes(60))
+        );
     }
 
     #[tokio::test]
