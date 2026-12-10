@@ -76,6 +76,20 @@ Zvoleno **A**. Vercel a GitHub Pages slouží jen jako hosting stejných statick
 servíruje přímo démon. Volitelný stav okna na stránce čte `GET /api/status/{slug}` z démona (přes Tailscale Funnel);
 když není dostupný, stránka funguje dál bez něj.
 
+## Zobrazení náhradní stránky přes HTTPS (rozhodnuto: postavit a otestovat všechny tři)
+
+Chyba certifikátu místo stránky je nepřijatelná. Zařízení jsou vlastní, takže:
+
+- **A – vlastní CA na zařízeních:** brána vystavuje certifikáty pro domény klientů podepsané vlastní CA, která má
+  Name Constraints jen na tyto domény. CA se jednou nainstaluje do tabletu a telefonu. Funguje v prohlížečích
+  (i HSTS domény, protože certifikát je pro zařízení platný); aplikace uživatelské CA ignorují. Nová doména = nová CA.
+- **B – doplněk prohlížeče:** při zavřeném okně přesměruje domény klientů na stránku s adresou. Bez certifikátů,
+  jen v prohlížeči s doplňkem (počítač, Firefox na Androidu).
+- **C – Tasker na Androidu:** při otevření hlídané aplikace a zavřeném okně otevře stránku s adresou. Pro aplikace.
+
+Uživatel: „Určitě něco fungovat nebude, tak si pak vybereme variantu, která funguje. Otestuj všechny.“
+Výsledek je testovací matice zařízení × varianta; volba varianty proběhne po testu.
+
 ## Rozhodnuté body
 
 - Jazyk backendu: Rust (navazuje na `btc-pay-server`); rozpracovaný náčrt ve větvi se přepracuje.

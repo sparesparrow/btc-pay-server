@@ -35,6 +35,8 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 - Každý `txid` se pro klienta připíše nejvýš jednou.
 - Stránka klienta nesmí obsahovat slug, adresu ani jméno jiného klienta; `site/index.html` žádné klienty nevypisuje.
 - Texty stránek česky.
+- Klíč CA (`ca.key`) nikdy neopustí stroj brány (ne do gitu, ne do `site/`, ne do notifikací); CA podepíše jen domény klientů (Name Constraints).
+- Všechny tři varianty zobrazení (A: vlastní CA, B: doplněk prohlížeče, C: Tasker) se postaví a otestují; uživatel si podle výsledků vybere.
 
 ## Review Focus
 
@@ -43,6 +45,7 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 2. Restart démona při otevřeném okně → okno se po restartu zavře ve správný čas a NextDNS se vrátí. *(Task 5, `restart_keeps_window_and_closes_later`)*
 3. NextDNS vrátí 5xx/timeout → okno zůstane „neaplikované“ a zkusí se znovu; při 404 u domény se chyba zaloguje s názvem domény a ostatní akce proběhnou. *(Task 4 + Task 5, `retries_after_nextdns_error`)*
 4. Esplora nedostupná nebo vrátí nesmysl → žádné připsání, žádný pád smyčky. *(Task 5, `chain_error_credits_nothing`)*
+6. CA nesmí umět podepsat nic mimo domény klientů, ani když by někdo ukradl `ca.key`. *(Task 7b, `ca_has_critical_name_constraints_for_client_domains`)*
 5. Platba přijde ve chvíli, kdy se okno zavírá → okno se znovu otevře (NextDNS znovu aplikováno). *(Task 5, `payment_during_close_reopens`)*
 
 ---
@@ -155,6 +158,40 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 - [ ] **Step 1: Testy** (`actix_web::test`) `gated_host_any_path_shows_client_page`, `host_with_port_routes_to_client`, `gated_page_is_no_store`, `status_open_and_closed`, `status_unknown_slug_404`, `cors_allows_configured_origin_only`, `serves_client_page`.
 - [ ] **Step 2:** FAIL. **Step 3:** Implementuj. **Step 4:** PASS + `cargo clippy -- -D warnings`. **Step 5:** Commit `feat: serve command with status api`.
 
+### Task 7b: Varianta A – HTTPS přes vlastní CA omezenou na domény klientů
+
+**Files:** Create `src/ca.rs`, `src/tls.rs`; Modify `src/main.rs` (příkaz `paygate ca init|export`), `Cargo.toml` (+ `rcgen`, `rustls`, `actix-web` feature `rustls-0_23`, dev: `x509-parser`).
+
+**Interfaces:**
+- Produces: `ca::init(dir: &Path, domains: &[String]) -> Result<()>` → `dir/ca.key` (mód 600) a `dir/ca.crt`: CA s **Name Constraints** (`permitted_subtrees` = přesně domény všech klientů + jejich subdomény, kritické rozšíření), platnost 2 roky, CN `Paygate local CA`;
+  `ca::export(dir) -> PathBuf` (cesta k `ca.crt` pro instalaci); `ca::fingerprint(dir) -> String` (SHA-256);
+  `tls::Resolver::new(ca_dir: &Path, domains: Vec<String>) -> Result<Resolver>` implementuje `rustls::server::ResolvesServerCert`: podle SNI vystaví (a nacachuje) leaf certifikát s platností 30 dní; SNI mimo seznam → `None` (handshake selže, žádný certifikát).
+- `serve` poslouchá i na `0.0.0.0:443` s tímto resolverem a obsluhuje stejnou `http::app`. Když `ca.crt` chybí, 443 se nespustí a zaloguje se varování.
+
+- [ ] **Step 1: Testy** `ca_has_critical_name_constraints_for_client_domains` (x509-parser), `leaf_for_gated_domain_verifies_against_ca` (rustls `WebPkiServerVerifier` s CA jako jediným rootem), `resolver_refuses_unlisted_sni` (`google.com` → `None`), `ca_key_file_mode_600`, `adding_domain_requires_reinit` (resolver s doménou mimo constraints vrátí chybu se zprávou „spusť paygate ca init a znovu nainstaluj ca.crt“).
+- [ ] **Step 2:** FAIL. **Step 3:** Implementuj. **Step 4:** PASS. **Step 5:** Commit `feat: name-constrained local CA for https replacement page`.
+
+### Task 7c: Varianta B – doplněk do prohlížeče
+
+**Files:** Create `extension/manifest.json` (Manifest V3, Chrome + Firefox, `permissions: ["declarativeNetRequest","storage","alarms"]`, `host_permissions` pro `public_status_url`), `extension/background.js`, `extension/options.html`, `extension/options.js`, `tests/extension.spec.js` (Playwright).
+
+**Interfaces:**
+- Options: `statusBase` (URL brány), `slug`, `domains` (předvyplní se z `GET /api/client/{slug}` → `{"domains":[…],"page_url":"…"}` – přidej endpoint do `http::app`).
+- `background.js`: alarm každých 30 s načte `/api/status/{slug}`; když `open == false`, nastaví dynamická pravidla `declarativeNetRequest` `redirect` pro `||{domain}^` (main_frame) na `page_url`; když `true`, pravidla smaže. Když brána neodpovídá, nechá poslední stav.
+
+- [ ] **Step 1: Test** `tests/extension.spec.js`: Chromium (`launchPersistentContext` s `--load-extension`, `headless: false` pod `xvfb-run` nebo `--headless=new`), mock server vrací `open:false` → navigace na `https://paygate-test.example/` skončí na `page_url`; přepni mock na `open:true` a zavolej alarm → navigace už přesměrovaná není.
+- [ ] **Step 2:** FAIL. **Step 3:** Implementuj (+ test endpointu `/api/client/{slug}` v Rustu: `client_endpoint_returns_domains_only_own`). **Step 4:** PASS. **Step 5:** Commit `feat: browser extension redirecting gated domains`.
+
+### Task 7d: Varianta C – Tasker na Androidu
+
+**Files:** Create `deploy/tasker/Paygate.prj.xml` (generovaný příkazem `paygate tasker --slug … --apps com.google.android.youtube,…`), `src/tasker.rs`, `deploy/tasker/README.md`.
+
+**Interfaces:**
+- `tasker::project_xml(status_url: &str, page_url: &str, apps: &[String]) -> String` – Tasker projekt: profil „Paygate“ s kontextem *Application* (seznam `apps`) → úloha: `HTTP Request GET {status_url}`, `If %http_data !~ *"open":true*` → `Go Home` + `Browse URL {page_url}` + `Flash "Zaplať a odemkni"`. Žádné tajemství v XML.
+
+- [ ] **Step 1: Testy** `tasker_xml_is_well_formed` (quick-xml parse), `tasker_xml_contains_status_and_page_url`, `tasker_xml_lists_apps`.
+- [ ] **Step 2:** FAIL. **Step 3:** Implementuj. **Step 4:** PASS. **Step 5:** Commit `feat: tasker project for app-level gating`.
+
 ### Task 8: Nasazovací soubory a dokumentace
 
 **Files:** Create `.github/workflows/pages.yml` (build → `paygate gen` s `paygate.pages.toml` bez tajemství → deploy `site/` přes `actions/deploy-pages`), `vercel.json` (`{"outputDirectory":"site","cleanUrls":true,"buildCommand":null}` + `site/` commitnuté generátorem), `deploy/paygate.service` (systemd, `EnvironmentFile=/etc/paygate.env`, `Restart=always`), `deploy/paygate.env.example`, `README.md` (česky: architektura, runbook přístupu k NextDNS ze specu, Tailscale `tailscale serve --bg 8080` a volitelně `tailscale funnel` pro `/api/status`). Uprav `.github/workflows/ci.yml` na `cargo test` + `clippy`.
@@ -171,6 +208,9 @@ Před každým krokem, který potřebuje tajemství nebo přístup, **zastav se 
 - [ ] Požádej uživatele o API klíč (podle runbooku ve specu, ideálně z editorského účtu). Spusť `paygate check-nextdns` → musí vidět `e5837e`.
 - [ ] Požádej uživatele o **novou, nepoužitou příjmovou adresu** z jeho běžné peněženky (žádný Trezor, žádný xpub) a o doménu pro test (doporuč `neverssl.com` – je jen http, takže náhradní stránka jde vidět). Vlož do `/etc/paygate.toml`, slug náhodný (`openssl rand -hex 8`), `gate_ip` = LAN IP stroje s bránou.
 - [ ] Ověř, že na zařízení na profilu `e5837e` `http://neverssl.com` po startu brány ukazuje stránku s adresou (rewrite vytvořený), a nasaď `paygate serve` jako systemd službu na domácím stroji, `tailscale serve --bg 8080`.
+- [ ] Varianta A: `paygate ca init`, pošli uživateli `ca.crt` (Join soubor nebo odkaz z brány v LAN) + otisk SHA-256 a návod: Android *Nastavení → Zabezpečení → Šifrování a pověření → Instalovat certifikát → Certifikát CA*. Před instalací ať porovná otisk.
+- [ ] Varianta B: zabal `extension/` (Chrome: „Načíst rozbalené“ na počítači; Firefox Android: přes `web-ext sign` nebo dočasně v Nightly). Popiš instalaci uživateli.
+- [ ] Varianta C: `paygate tasker …`, pošli `Paygate.prj.xml` na telefon a tablet (Join), uživatel ho v Taskeru importuje (*dlouhé podržení na Projekty → Import*).
 - [ ] Push větve; zapni GitHub Pages (Source: GitHub Actions); Vercel `vercel deploy --prod` (pokud uživatel dá `VERCEL_TOKEN`, jinak napiš kroky pro import repa v UI).
 
 ### Task 10: Ověření a notifikace na telefon
@@ -178,5 +218,11 @@ Před každým krokem, který potřebuje tajemství nebo přístup, **zastav se 
 - [ ] `superpowers:verification-before-completion`: `cargo test`, `curl` na stránku klienta přes LAN, Tailscale, GitHub Pages a Vercel → 200 a obsahuje adresu; `GET /api/status/{slug}` → `{"open":false}`.
 - [ ] `superpowers:requesting-code-review` nad celou větví; oprav nálezy.
 - [ ] Pošli uživateli notifikaci na telefon: nástroj `PushNotification`, pokud ho session má; jinak Join (`https://joinjoaomgcd.appspot.com/_ah/api/messaging/v1/sendPush?apikey=$JOIN_API_KEY&deviceNames=Pixel&title=Paygate&text=…`) nebo `ntfy`. Text: „Paygate běží. Otevři http://neverssl.com (nebo {URL}) a pošli aspoň {min_sats} sats na {adresa}.“
-- [ ] Sleduj log démona. Po zachycení platby ověř: `GET /api/status/{slug}` → `open: true`, v NextDNS (MCP nebo `curl GET /rewrites`) rewrite testovací domény zmizel a `http://neverssl.com` ukazuje skutečný web. Pošli druhou notifikaci s výsledkem a časem zavření. Po vypršení ověř, že rewrite je zpět, a pošli třetí notifikaci.
+- [ ] **Testovací matice (vše při zavřeném okně, pak znovu při otevřeném):** pro tablet i telefon vyplň tabulku a ulož ji do `docs/test-matrix-2026-12.md`:
+
+  | Zařízení | http://neverssl.com | https://paygate test doména (A) | https://youtube.com v Chrome (A) | YouTube v doplňku (B) | aplikace YouTube (C) |
+  |---|---|---|---|---|---|
+
+  Hodnoty: `stránka s adresou` / `chyba certifikátu` / `nenačte se` / `normální web`. Co jde ověřit vzdáleně (adb přes Tailscale, Join screenshot), ověř sám; zbytek nech potvrdit uživatele jednou otázkou na řádek.
+- [ ] Sleduj log démona. Po zachycení platby ověř: `GET /api/status/{slug}` → `open: true`, v NextDNS (MCP nebo `curl GET /rewrites`) rewrite testovací domény zmizel a `http://neverssl.com` ukazuje skutečný web. Pošli druhou notifikaci s výsledkem, časem zavření a vyplněnou maticí (která varianta funguje kde). Po vypršení ověř, že rewrite je zpět, a pošli třetí notifikaci.
 - [ ] Otevři PR `paygate-nextdns → main` se shrnutím a výsledkem testovací platby.
