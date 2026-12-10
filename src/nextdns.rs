@@ -1,0 +1,591 @@
+//! NextDNS API client: a closed window rewrites the client's domains to the gate.
+//! The API key goes only into the request header, never into errors or logs.
+
+use crate::config::{normalize_domain, Client, Config, Mode};
+use anyhow::{anyhow, bail, Context, Result};
+use log::{info, warn};
+use reqwest::header::HeaderValue;
+use reqwest::{redirect, Method};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::IpAddr;
+use std::time::Duration;
+
+pub const BASE_URL: &str = "https://api.nextdns.io";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+// No `Debug`: it would print the key.
+pub struct NextDns {
+    api_key: String,
+    profile: String,
+    base_url: String,
+    dry_run: bool,
+    http: reqwest::Client,
+}
+
+impl NextDns {
+    pub fn new(api_key: String, profile: String, base_url: String, dry_run: bool) -> NextDns {
+        NextDns {
+            api_key: api_key.trim().to_string(),
+            profile,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            dry_run,
+            // A redirect would carry the key header to another host.
+            http: reqwest::Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .redirect(redirect::Policy::none())
+                .build()
+                .expect("TLS backend of the HTTP client"),
+        }
+    }
+
+    /// Makes NextDNS match the window. Idempotent; tries every domain and
+    /// reports all failures in one error. `dry_run` only logs.
+    pub async fn apply(&self, client: &Client, open: bool, gate_ip: IpAddr) -> Result<()> {
+        let action = if open { "open" } else { "close" };
+        if self.dry_run {
+            for domain in &client.domains {
+                info!("dry run: would {action} {domain}");
+            }
+            return Ok(());
+        }
+        let failures = match client.mode {
+            Mode::RewriteToGate => self.apply_rewrites(&client.domains, open, gate_ip).await,
+            Mode::DenylistPause => self.apply_denylist(&client.domains, open).await,
+        };
+        if !failures.is_empty() {
+            bail!("NextDNS {action} failed: {}", failures.join("; "));
+        }
+        Ok(())
+    }
+
+    /// Closed = a rewrite to the gate exists. Returns one line per failure.
+    async fn apply_rewrites(&self, domains: &[String], open: bool, gate_ip: IpAddr) -> Vec<String> {
+        let path = format!("/profiles/{}/rewrites", self.profile);
+        let rewrites: Vec<Rewrite> = match self.list(&path).await {
+            Ok(rewrites) => rewrites,
+            Err(e) => return vec![format!("{}: cannot list rewrites: {e:#}", domains.join(", "))],
+        };
+        let is_gate = |rewrite: &Rewrite| rewrite.content.parse() == Ok(gate_ip);
+
+        let mut failures = Vec::new();
+        for domain in domains {
+            let mut same_name = rewrites
+                .iter()
+                .filter(|r| normalize_domain(&r.name) == *domain)
+                .peekable();
+            if open {
+                // Rewrites pointing elsewhere are not ours and stay.
+                for rewrite in same_name.filter(|r| is_gate(r)) {
+                    let target = format!("{path}/{}", rewrite.id);
+                    if let Err(e) = self.call(Method::DELETE, &target, None).await {
+                        failures.push(format!("{domain}: {e:#}"));
+                    }
+                }
+            } else if same_name.peek().is_none() {
+                let body = json!({"name": domain, "content": gate_ip.to_string()});
+                if let Err(e) = self.call(Method::POST, &path, Some(body)).await {
+                    failures.push(format!("{domain}: {e:#}"));
+                }
+            } else if !same_name.any(is_gate) {
+                warn!("{domain} has a rewrite to another target, the gate page is not shown");
+            }
+        }
+        failures
+    }
+
+    /// Closed = the denylist entry is active. The entry has to exist already.
+    async fn apply_denylist(&self, domains: &[String], open: bool) -> Vec<String> {
+        let mut failures = Vec::new();
+        for domain in domains {
+            let path = format!("/profiles/{}/denylist/{domain}", self.profile);
+            let body = json!({"active": !open});
+            if let Err(e) = self.call(Method::PATCH, &path, Some(body)).await {
+                failures.push(format!("{domain}: {e:#}"));
+            }
+        }
+        failures
+    }
+
+    /// Closes every client without an open window, whatever NextDNS has now.
+    pub async fn ensure_closed_on_start(&self, cfg: &Config, open_slugs: &[String]) -> Result<()> {
+        let mut failures = Vec::new();
+        for client in cfg.clients.iter().filter(|c| !open_slugs.contains(&c.slug)) {
+            if let Err(e) = self.apply(client, false, cfg.nextdns.gate_ip).await {
+                failures.push(format!("{e:#}"));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("closing on start failed: {}", failures.join("; "));
+        }
+        Ok(())
+    }
+
+    /// `(id, name, role)` of every profile the key can see.
+    pub async fn profiles(&self) -> Result<Vec<(String, String, String)>> {
+        let profiles: Vec<Profile> = self
+            .list("/profiles")
+            .await
+            .context("cannot list NextDNS profiles")?;
+        Ok(profiles
+            .into_iter()
+            .map(|p| (p.id, p.name, p.role))
+            .collect())
+    }
+
+    async fn list<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
+        let body = self
+            .call(Method::GET, path, None)
+            .await?
+            .context("empty response")?;
+        // The parser's message could repeat the body, so it is dropped.
+        serde_json::from_value::<List<T>>(body)
+            .map(|list| list.data)
+            .map_err(|_| anyhow!("unexpected response shape"))
+    }
+
+    /// The JSON body of a successful call, if there is one. A non-empty
+    /// `errors` member is a failure whatever the status says.
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<Value>> {
+        let mut key = HeaderValue::from_str(&self.api_key)
+            .map_err(|_| anyhow!("NEXTDNS_API_KEY has characters not allowed in a header"))?;
+        key.set_sensitive(true);
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.base_url))
+            .header("X-Api-Key", key);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(|e| e.without_url())?;
+        let status = response.status();
+        let text = response.text().await.map_err(|e| e.without_url())?;
+        let parsed: Option<Value> = serde_json::from_str(&text).ok();
+
+        if let Some(errors) = parsed.as_ref().and_then(|body| body.get("errors")) {
+            if !errors.is_null() && errors.as_array().is_none_or(|list| !list.is_empty()) {
+                bail!("HTTP {}: {}", status.as_u16(), self.error_codes(errors));
+            }
+        }
+        if !status.is_success() {
+            bail!("HTTP {}", status.as_u16());
+        }
+        if parsed.is_none() && !text.trim().is_empty() {
+            bail!("HTTP {}: response is not JSON", status.as_u16());
+        }
+        Ok(parsed)
+    }
+
+    /// Only the `code`s, and never the key even if the server repeats it.
+    fn error_codes(&self, errors: &Value) -> String {
+        let codes: Vec<&str> = errors
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| error.get("code")?.as_str())
+            .collect();
+        let mut codes = codes.join(", ");
+        if !self.api_key.is_empty() {
+            codes = codes.replace(&self.api_key, "***");
+        }
+        if codes.is_empty() {
+            return "errors in the response".into();
+        }
+        codes.chars().take(100).collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct List<T> {
+    data: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct Rewrite {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    role: String,
+}
+
+/// Why the key's reach is wider or weaker than it should be; empty when fine.
+pub fn scope_warnings(profiles: &[(String, String, String)], wanted: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let others: Vec<&str> = profiles
+        .iter()
+        .filter(|(id, _, _)| id != wanted)
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    if !others.is_empty() {
+        warnings.push(format!(
+            "the API key also reaches other profiles: {}",
+            others.join(", ")
+        ));
+    }
+    match profiles.iter().find(|(id, _, _)| id == wanted) {
+        None => warnings.push(format!("the API key does not see profile {wanted}")),
+        Some((_, _, role)) if role != "owner" && role != "editor" => warnings.push(format!(
+            "role on profile {wanted} is {role:?}, not owner or editor"
+        )),
+        Some(_) => {}
+    }
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ChainConfig, NextDnsConfig};
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const KEY: &str = "test-key";
+    const REWRITES: &str = "/profiles/abc123/rewrites";
+
+    fn gate() -> IpAddr {
+        "192.168.1.10".parse().unwrap()
+    }
+
+    fn client(slug: &str, mode: Mode, domains: &[&str]) -> Client {
+        Client {
+            slug: slug.into(),
+            label: "Test".into(),
+            address: "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu".into(),
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            mode,
+            price_sats_per_hour: 1000,
+            min_sats: 500,
+            links: Vec::new(),
+            webhook: None,
+        }
+    }
+
+    fn rewriting(domains: &[&str]) -> Client {
+        client("slug-aaaaaaaa", Mode::RewriteToGate, domains)
+    }
+
+    fn pausing(domains: &[&str]) -> Client {
+        client("slug-aaaaaaaa", Mode::DenylistPause, domains)
+    }
+
+    fn dns_at(url: &str, dry_run: bool) -> NextDns {
+        NextDns::new(KEY.into(), "abc123".into(), url.into(), dry_run)
+    }
+
+    fn dns(server: &MockServer) -> NextDns {
+        dns_at(&server.uri(), false)
+    }
+
+    fn rewrite(id: &str, name: &str, content: &str) -> Value {
+        json!({"id": id, "name": name, "type": "A", "content": content})
+    }
+
+    async fn mount_list(server: &MockServer, rewrites: Vec<Value>) {
+        Mock::given(method("GET"))
+            .and(path(REWRITES))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": rewrites})))
+            .mount(server)
+            .await;
+    }
+
+    fn created() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({"data": {"id": "new1"}}))
+    }
+
+    /// "METHOD /path" of everything the server got, listing excluded.
+    async fn writes(server: &MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn close_creates_rewrite_to_gate_ip() {
+        let server = MockServer::start().await;
+        mount_list(&server, vec![]).await;
+        for domain in ["a.example", "b.example"] {
+            Mock::given(method("POST"))
+                .and(path(REWRITES))
+                .and(body_json(json!({"name": domain, "content": "192.168.1.10"})))
+                .respond_with(created())
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client = rewriting(&["a.example", "b.example"]);
+        dns(&server).apply(&client, false, gate()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_is_idempotent_when_rewrite_exists() {
+        let server = MockServer::start().await;
+        let existing = rewrite("r1", "A.Example.", "192.168.1.10");
+        mount_list(&server, vec![existing]).await;
+        let client = rewriting(&["a.example"]);
+        dns(&server).apply(&client, false, gate()).await.unwrap();
+        assert!(writes(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_deletes_only_own_rewrites() {
+        let server = MockServer::start().await;
+        let listed = vec![
+            rewrite("own", "a.example", "192.168.1.10"),
+            rewrite("foreign-ip", "a.example", "10.0.0.1"),
+            rewrite("foreign-name", "other.example", "192.168.1.10"),
+            rewrite("foreign-cname", "a.example", "elsewhere.example"),
+        ];
+        mount_list(&server, listed).await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let client = rewriting(&["a.example"]);
+        dns(&server).apply(&client, true, gate()).await.unwrap();
+        assert_eq!(writes(&server).await, [format!("DELETE {REWRITES}/own")]);
+    }
+
+    #[tokio::test]
+    async fn denylist_pause_open_sends_active_false() {
+        for (open, active) in [(true, false), (false, true)] {
+            let server = MockServer::start().await;
+            Mock::given(method("PATCH"))
+                .and(path("/profiles/abc123/denylist/a.example"))
+                .and(body_json(json!({"active": active})))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client = pausing(&["a.example"]);
+            dns(&server).apply(&client, open, gate()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn error_lists_failed_domains() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/bad.example"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/good.example"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = pausing(&["bad.example", "good.example"]);
+        let error = dns(&server).apply(&client, true, gate()).await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("bad.example") && text.contains("500"), "{text}");
+        assert!(!text.contains("good.example"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn errors_in_a_200_body_are_failures() {
+        let server = MockServer::start().await;
+        mount_list(&server, vec![]).await;
+        Mock::given(method("POST"))
+            .and(body_json(json!({"name": "bad.example", "content": "192.168.1.10"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"errors": [{"code": "conflict"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_json(json!({"name": "good.example", "content": "192.168.1.10"})))
+            .respond_with(created())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = rewriting(&["bad.example", "good.example"]);
+        let error = dns(&server).apply(&client, false, gate()).await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("bad.example") && text.contains("conflict"), "{text}");
+        assert!(!text.contains("good.example"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn unusable_rewrite_list_fails_without_writing() {
+        let bad = [
+            ResponseTemplate::new(500),
+            ResponseTemplate::new(200).set_body_string("<html>portal</html>"),
+            ResponseTemplate::new(200).set_body_json(json!({})),
+            ResponseTemplate::new(200),
+        ];
+        for response in bad {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+            let client = rewriting(&["a.example"]);
+            let error = dns(&server).apply(&client, false, gate()).await.unwrap_err();
+            assert!(format!("{error:#}").contains("a.example"));
+            assert!(writes(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_api_key_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(REWRITES))
+            .and(header("X-Api-Key", KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": []})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(header("X-Api-Key", KEY))
+            .respond_with(created())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = rewriting(&["a.example"]);
+        dns(&server).apply(&client, false, gate()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn errors_never_contain_api_key() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(json!({"errors": [{"code": KEY}]})),
+            )
+            .mount(&server)
+            .await;
+        // A server echoing the key, and one that is not there at all.
+        for dns in [dns(&server), dns_at("http://127.0.0.1:1", false)] {
+            let client = rewriting(&["a.example"]);
+            let applied = dns.apply(&client, false, gate()).await.unwrap_err();
+            let listed = dns.profiles().await.unwrap_err();
+            for error in [applied, listed] {
+                let text = format!("{error} / {error:#} / {error:?}");
+                assert!(!text.contains(KEY), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        let elsewhere = MockServer::start().await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", elsewhere.uri().as_str()),
+            )
+            .mount(&server)
+            .await;
+        assert!(dns(&server).profiles().await.is_err());
+        assert!(elsewhere.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_sends_nothing() {
+        let server = MockServer::start().await;
+        let dns = dns_at(&server.uri(), true);
+        for client in [rewriting(&["a.example"]), pausing(&["a.example"])] {
+            for open in [true, false] {
+                dns.apply(&client, open, gate()).await.unwrap();
+            }
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    fn config(clients: Vec<Client>) -> Config {
+        Config {
+            listen: "127.0.0.1:0".into(),
+            site_dir: "site".into(),
+            db_path: "paygate.db".into(),
+            public_status_url: None,
+            allowed_origins: Vec::new(),
+            chain: ChainConfig::default(),
+            nextdns: NextDnsConfig {
+                profile: "abc123".into(),
+                dry_run: false,
+                gate_ip: gate(),
+            },
+            clients,
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_closed_on_start_closes_all_but_open_clients() {
+        let server = MockServer::start().await;
+        for domain in ["a.example", "c.example"] {
+            Mock::given(method("PATCH"))
+                .and(path(format!("/profiles/abc123/denylist/{domain}")))
+                .and(body_json(json!({"active": true})))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let cfg = config(vec![
+            client("slug-aaaaaaaa", Mode::DenylistPause, &["a.example"]),
+            client("slug-bbbbbbbb", Mode::DenylistPause, &["b.example"]),
+            client("slug-cccccccc", Mode::DenylistPause, &["c.example"]),
+        ]);
+        let open = ["slug-bbbbbbbb".to_string()];
+        dns(&server).ensure_closed_on_start(&cfg, &open).await.unwrap();
+        assert_eq!(writes(&server).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ensure_closed_on_start_tries_every_client_and_fails() {
+        let server = MockServer::start().await;
+        let cfg = config(vec![
+            client("slug-aaaaaaaa", Mode::DenylistPause, &["a.example"]),
+            client("slug-bbbbbbbb", Mode::DenylistPause, &["b.example"]),
+        ]);
+        // Nothing is mounted, so every call gets a 404.
+        let error = dns(&server).ensure_closed_on_start(&cfg, &[]).await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("a.example") && text.contains("b.example"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn profiles_lists_id_name_role() {
+        let server = MockServer::start().await;
+        let body = json!({"data": [{"id": "abc123", "name": "Home", "role": "editor"}]});
+        Mock::given(method("GET"))
+            .and(path("/profiles"))
+            .and(header("X-Api-Key", KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let profiles = dns(&server).profiles().await.unwrap();
+        assert_eq!(profiles, [("abc123".into(), "Home".into(), "editor".into())]);
+    }
+
+    #[test]
+    fn scope_warnings_for_wide_or_weak_keys() {
+        let p = |id: &str, role: &str| (id.to_string(), "n".to_string(), role.to_string());
+        assert!(scope_warnings(&[p("abc123", "editor")], "abc123").is_empty());
+        assert!(scope_warnings(&[p("abc123", "owner")], "abc123").is_empty());
+        let wide = scope_warnings(&[p("abc123", "owner"), p("zzz999", "owner")], "abc123");
+        assert!(wide.len() == 1 && wide[0].contains("zzz999"), "{wide:?}");
+        let weak = scope_warnings(&[p("abc123", "viewer")], "abc123");
+        assert!(weak.len() == 1 && weak[0].contains("viewer"), "{weak:?}");
+        assert!(!scope_warnings(&[], "abc123").is_empty());
+    }
+}

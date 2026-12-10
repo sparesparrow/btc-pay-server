@@ -185,7 +185,7 @@ impl Config {
     }
 }
 
-fn normalize_domain(domain: &str) -> String {
+pub(crate) fn normalize_domain(domain: &str) -> String {
     domain.trim().to_lowercase().trim_end_matches('.').to_string()
 }
 
