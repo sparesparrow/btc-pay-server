@@ -12,6 +12,7 @@ mod onchain;
 #[allow(dead_code)]
 mod watcher;
 mod sitegen;
+mod http;
 
 use std::path::PathBuf;
 
@@ -87,6 +88,75 @@ async fn check_nextdns(cfg: &Config) -> i32 {
     code
 }
 
+async fn serve(cfg: Config) -> i32 {
+    use std::sync::Arc;
+    let Ok(key) = std::env::var("NEXTDNS_API_KEY") else {
+        eprintln!("error: NEXTDNS_API_KEY is not set");
+        return 1;
+    };
+    let cfg = Arc::new(cfg);
+    let ledger = match ledger::Ledger::open(&cfg.db_path) {
+        Ok(l) => Arc::new(l),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return 1;
+        }
+    };
+    if let Err(e) = sitegen::generate(&cfg, &cfg.site_dir) {
+        eprintln!("error: {e:#}");
+        return 1;
+    }
+    let nd = Arc::new(nextdns::NextDns::new(
+        key,
+        cfg.nextdns.profile.clone(),
+        "https://api.nextdns.io".into(),
+        cfg.nextdns.dry_run,
+    ));
+    // The watcher only reconciles on changes; align NextDNS with the DB once at startup.
+    let now = chrono::Utc::now();
+    let open: Vec<String> = cfg
+        .clients
+        .iter()
+        .filter(|c| ledger.status(&c.slug, now).map(|s| s.open).unwrap_or(false))
+        .map(|c| c.slug.clone())
+        .collect();
+    nd.ensure_closed_on_start(&cfg, &open).await;
+    let chain: Arc<dyn onchain::ChainSource> = Arc::new(onchain::Esplora::new(&cfg.chain.esplora_url));
+    let watcher = watcher::Watcher::new(cfg.clone(), chain, ledger.clone(), nd);
+    tokio::spawn(watcher.run());
+
+    let (l, c) = (ledger.clone(), cfg.clone());
+    let mut server = actix_web::HttpServer::new(move || http::app(l.clone(), c.clone()));
+    server = match server.bind(&cfg.listen) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot listen on {}: {e}", cfg.listen);
+            return 1;
+        }
+    };
+    // Gated domains resolve to the gate on port 80; may need privileges.
+    match std::net::TcpListener::bind("0.0.0.0:80") {
+        Ok(l80) => match server.listen(l80) {
+            Ok(s) => server = s,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        },
+        Err(e) => {
+            eprintln!("error: cannot listen on 0.0.0.0:80: {e} (gated domains need port 80)");
+            return 1;
+        }
+    }
+    match server.run().await {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -119,9 +189,6 @@ fn main() {
             }
         }
     }
-    eprintln!(
-        "paygate {cmd}: config ok ({} client(s)); command not implemented yet",
-        cfg.clients.len()
-    );
-    std::process::exit(1);
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    std::process::exit(rt.block_on(serve(cfg)));
 }

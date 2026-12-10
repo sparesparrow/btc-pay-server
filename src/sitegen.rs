@@ -197,6 +197,15 @@ min_sats = 700
     }
 
     #[test]
+    fn copy_button_has_http_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        generate(&cfg(), dir.path()).unwrap();
+        let page = read(&dir.path().join("slugaaaaaaaa1/index.html"));
+        assert!(page.contains("execCommand(\"copy\")"));
+        assert!(page.contains("isSecureContext"));
+    }
+
+    #[test]
     fn qr_svg_is_valid_svg() {
         let out = tempfile::tempdir().unwrap();
         generate(&cfg(), out.path()).unwrap();
