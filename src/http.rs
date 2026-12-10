@@ -39,6 +39,22 @@ async fn status(state: web::Data<State>, slug: web::Path<String>) -> HttpRespons
     }
 }
 
+/// Options prefill for the browser extension: only this client's own data.
+async fn client_info(state: web::Data<State>, slug: web::Path<String>) -> HttpResponse {
+    let Some(c) = state.cfg.clients.iter().find(|c| c.slug == *slug) else {
+        return HttpResponse::NotFound().finish();
+    };
+    // The gate serves the client page on any path; use its IP so the target is never a gated host.
+    let host = match state.cfg.nextdns.gate_ip {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    let page_url = format!("http://{host}/{}/", c.slug);
+    HttpResponse::Ok()
+        .insert_header(CacheControl(vec![CacheDirective::NoStore]))
+        .json(serde_json::json!({ "domains": c.domains, "page_url": page_url }))
+}
+
 fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
     let mut p = root.to_path_buf();
     for part in Path::new(url_path.trim_start_matches('/')).components() {
@@ -117,6 +133,7 @@ pub fn app(
         .wrap(cors)
         .app_data(web::Data::new(State { ledger, cfg }))
         .route("/api/status/{slug}", web::get().to(status))
+        .route("/api/client/{slug}", web::get().to(client_info))
         .default_service(web::to(fallback))
 }
 
@@ -288,6 +305,29 @@ min_sats = 500
             .uri("/../secret")
             .insert_header(("host", "gate.lan"))
             .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn client_endpoint_returns_domains_only_own() {
+        let e = env();
+        let mut cfg = (*e.cfg).clone();
+        let mut other = cfg.clients[0].clone();
+        other.slug = "slugbbbbbbbb2".into();
+        other.domains = vec!["secret-other.example".into()];
+        cfg.clients.push(other);
+        let app = test::init_service(app(e.ledger, Arc::new(cfg))).await;
+        let req = test::TestRequest::get().uri(&format!("/api/client/{SLUG}")).to_request();
+        let res = test::call_service(&app, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = test::read_body(res).await;
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains("secret-other"), "{text}");
+        assert!(!text.contains("slugbbbb"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["domains"], serde_json::json!(["a.example"]));
+        assert_eq!(v["page_url"], format!("http://192.168.1.10/{SLUG}/"));
+        let req = test::TestRequest::get().uri("/api/client/nope").to_request();
         assert_eq!(test::call_service(&app, req).await.status(), StatusCode::NOT_FOUND);
     }
 }
