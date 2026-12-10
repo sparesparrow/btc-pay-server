@@ -90,6 +90,16 @@ Chyba certifikátu místo stránky je nepřijatelná. Zařízení jsou vlastní,
 Uživatel: „Určitě něco fungovat nebude, tak si pak vybereme variantu, která funguje. Otestuj všechny.“
 Výsledek je testovací matice zařízení × varianta; volba varianty proběhne po testu.
 
+## Blokovací stránka = naše stránka s BTC adresou (rozhodnuto 2026-12-10)
+
+- Vlastní blokovací stránka NextDNS (Settings → Block Page) **nejde upravit**, adresu na ni nedostaneme.
+  Proto pro domény brány NextDNS **neblokuje**, ale **přepisuje** (Rewrites) na `gate_ip`; blokovací stránkou je
+  tak stránka brány s BTC adresou, QR kódem a ceníkem.
+- Platí jen pro domény klientů brány. Běžné blocklisty (reklamy, trackery) dál řeší NextDNS; jejich Block Page
+  doporučeno **vypnout** (jinak chyba certifikátu, pokud není nainstalovaná NextDNS Root CA).
+- Domény brány nesmí být zároveň v denylistu ani v blokované kategorii, jinak NextDNS vrátí svou stránku
+  místo rewritu. `paygate check-nextdns` to ověří.
+
 ## Rozhodnuté body
 
 - Jazyk backendu: Rust (navazuje na `btc-pay-server`); rozpracovaný náčrt ve větvi se přepracuje.

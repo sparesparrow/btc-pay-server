@@ -31,6 +31,7 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 - `NEXTDNS_API_KEY` jen z prostředí (nikdy v `paygate.toml`, v `site/` ani v gitu); `site/` nesmí obsahovat řetězec klíče (test).
 - NextDNS: base `https://api.nextdns.io`, hlavička `X-Api-Key`; denylist/allowlist `PATCH /profiles/{p}/{list}/{domain}` s `{"active":bool}`, `POST /profiles/{p}/{list}` s `{"id":domain}`; neexistující položka → `404`.
 - Profil `e5837e` je výchozí `nextdns.profile`. Rewrites: `POST /profiles/{p}/rewrites {"name":d,"content":gate_ip}` → `data.id`; `DELETE /profiles/{p}/rewrites/{id}`; `GET /profiles/{p}/rewrites`.
+- Blokovací stránkou pro domény klientů je VŽDY stránka brány (rewrite na `gate_ip`); NextDNS Block Page se pro ně nepoužívá a nesmí je předběhnout denylist.
 - Výchozí režim klienta `rewrite_to_gate`: zavřeno = rewrite existuje, otevřeno = rewrite neexistuje. Doména smí patřit jen jednomu klientovi.
 - Adresa klienta je řetězec v konfiguraci, validovaný přes `bitcoin::Address::from_str(..).require_network(network)`; výchozí Esplora `https://mempool.space/api`; výchozí `min_confirmations = 0`, `poll_seconds = 30`.
 - Minuty: `sats * 60 / price_sats_per_hour` (celočíselně dolů); platba `< min_sats` se zapíše, ale okno neotevře.
@@ -118,9 +119,9 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
   `NextDns::apply(&self, client: &Client, open: bool, gate_ip: IpAddr) -> Result<()>` – `RewriteToGate`: zavření = pro každou doménu bez existujícího rewritu (`GET /rewrites`, porovnej `name`) `POST /rewrites {"name": d, "content": gate_ip}`; otevření = `DELETE /rewrites/{id}` pro rewrity s `name` v doménách klienta a `content == gate_ip` (cizí rewrity nikdy nemazat); `DenylistPause`: `PATCH /profiles/{p}/denylist/{d}` s `{"active": !open}`; operace je idempotentní; projde všechny domény, chyby sebere a vrátí jednu souhrnnou s názvy domén; `dry_run` jen loguje;
   `NextDns::ensure_closed_on_start(&self, cfg: &Config, open_slugs: &[String])` – při startu dorovná rewrity podle DB;
   `NextDns::profiles(&self) -> Result<Vec<(String /*id*/, String /*name*/, String /*role*/)>>` (`GET /profiles`).
-- `paygate check-nextdns` vypíše profily a role; skončí kódem 2 a varováním, když klíč vidí víc než `nextdns.profile` nebo role není `owner|editor`.
+- `paygate check-nextdns` vypíše profily a role; dále `GET /profiles/{p}` a varuje (exit 2), když je doména klienta v `denylist` nebo když je `settings.blockPage.enabled == true` (doporučí vypnout); skončí kódem 2 a varováním, když klíč vidí víc než `nextdns.profile` nebo role není `owner|editor`.
 
-- [ ] **Step 1: Testy (wiremock)** `close_creates_rewrite_to_gate_ip`, `close_is_idempotent_when_rewrite_exists`, `open_deletes_only_own_rewrites` (rewrite stejné domény s jinou IP zůstane), `denylist_pause_open_sends_active_false`, `error_lists_failed_domains` (jedna doména 500, druhá 204 → druhá i tak zavolána, chyba obsahuje název první), `sends_api_key_header`, `dry_run_sends_nothing`.
+- [ ] **Step 1: Testy (wiremock)** `close_creates_rewrite_to_gate_ip`, `close_is_idempotent_when_rewrite_exists`, `open_deletes_only_own_rewrites` (rewrite stejné domény s jinou IP zůstane), `denylist_pause_open_sends_active_false`, `error_lists_failed_domains` (jedna doména 500, druhá 204 → druhá i tak zavolána, chyba obsahuje název první), `check_warns_gate_domain_in_denylist`, `check_warns_block_page_enabled`, `sends_api_key_header`, `dry_run_sends_nothing`.
 - [ ] **Step 2:** FAIL. **Step 3:** Implementuj. **Step 4:** PASS. **Step 5:** Commit `feat: nextdns client and check-nextdns command`.
 
 ### Task 5: Hlídač (watcher) a srovnání stavu
