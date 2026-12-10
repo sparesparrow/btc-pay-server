@@ -1,6 +1,13 @@
 /target
 /paygate.toml
 *.db
+*.db-journal
+*.db-wal
+*.db-shm
 .env
-/site/
-/ca.key
+
+# local CA: ca.key must never leave the gate machine
+/ca/
+ca.key
+*.key
+/site

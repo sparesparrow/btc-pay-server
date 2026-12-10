@@ -32,7 +32,7 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 - NextDNS: base `https://api.nextdns.io`, hlavička `X-Api-Key`; denylist/allowlist `PATCH /profiles/{p}/{list}/{domain}` s `{"active":bool}`, `POST /profiles/{p}/{list}` s `{"id":domain}`; neexistující položka → `404`.
 - Profil `e5837e` je výchozí `nextdns.profile`. Rewrites: `POST /profiles/{p}/rewrites {"name":d,"content":gate_ip}` → `data.id`; `DELETE /profiles/{p}/rewrites/{id}`; `GET /profiles/{p}/rewrites`.
 - Výchozí režim klienta `rewrite_to_gate`: zavřeno = rewrite existuje, otevřeno = rewrite neexistuje. Doména smí patřit jen jednomu klientovi.
-- Adresa klienta je řetězec v konfiguraci, validovaný přes `bitcoin::Address::from_str(..).require_network(network)`; výchozí Esplora `https://mempool.space/api`; výchozí `min_confirmations = 0`, `poll_seconds = 30`.
+- Adresa klienta je řetězec v konfiguraci, validovaný přes `bitcoin::Address::from_str(..).require_network(network)`; výchozí Esplora `https://mempool.space/api`; výchozí `min_confirmations = 1` (0 jen vědomě: nepotvrzenou platbu jde přebít přes RBF), `poll_seconds = 30`.
 - Minuty: `sats * 60 / price_sats_per_hour` (celočíselně dolů); platba `< min_sats` se zapíše, ale okno neotevře.
 - Každý `txid` se pro klienta připíše nejvýš jednou.
 - Stránka klienta nesmí obsahovat slug, adresu ani jméno jiného klienta; `site/index.html` žádné klienty nevypisuje.
