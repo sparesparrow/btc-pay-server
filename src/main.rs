@@ -2,6 +2,10 @@
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
+mod credit;
+#[allow(dead_code)]
+mod ledger;
+#[allow(dead_code)]
 mod onchain;
 
 use std::path::PathBuf;
