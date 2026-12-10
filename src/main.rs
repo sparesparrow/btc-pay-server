@@ -194,7 +194,9 @@ async fn serve(cfg: Config) -> i32 {
         }
     };
     // Gated domains resolve to the gate on port 80; may need privileges.
-    match std::net::TcpListener::bind("0.0.0.0:80") {
+    // Bound to the gate address only (not every interface) unless nextdns.gate_bind says otherwise.
+    let gate_bind = cfg.gate_bind_ip();
+    match std::net::TcpListener::bind((gate_bind, 80)) {
         Ok(l80) => match server.listen(l80) {
             Ok(s) => server = s,
             Err(e) => {
@@ -203,7 +205,7 @@ async fn serve(cfg: Config) -> i32 {
             }
         },
         Err(e) => {
-            eprintln!("error: cannot listen on 0.0.0.0:80: {e} (gated domains need port 80)");
+            eprintln!("error: cannot listen on {gate_bind}:80: {e} (gated domains need port 80; set nextdns.gate_bind)");
             return 1;
         }
     }
@@ -213,10 +215,10 @@ async fn serve(cfg: Config) -> i32 {
         match tls::Resolver::new(&cfg.ca_dir, domains) {
             Ok(r) => {
                 let tls_cfg = tls::server_config(Arc::new(r));
-                server = match server.bind_rustls_0_23("0.0.0.0:443", tls_cfg) {
+                server = match server.bind_rustls_0_23((gate_bind, 443), tls_cfg) {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!("error: cannot listen on 0.0.0.0:443: {e}");
+                        eprintln!("error: cannot listen on {gate_bind}:443: {e}");
                         return 1;
                     }
                 };

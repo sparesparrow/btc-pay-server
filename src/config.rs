@@ -48,6 +48,9 @@ pub struct NextDnsConfig {
     pub dry_run: bool,
     /// LAN or Tailscale IP of the gate that serves the replacement page.
     pub gate_ip: IpAddr,
+    /// Address the gate listens on for ports 80/443; defaults to `gate_ip` (set `0.0.0.0` for all interfaces).
+    #[serde(default)]
+    pub gate_bind: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -165,6 +168,11 @@ fn scan_private(v: &toml::Value) -> bool {
 }
 
 impl Config {
+    /// Interface for the gate's ports 80/443.
+    pub fn gate_bind_ip(&self) -> IpAddr {
+        self.nextdns.gate_bind.unwrap_or(self.nextdns.gate_ip)
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
@@ -292,6 +300,18 @@ min_sats = 500
 
     fn one(slug: &str, addr: &str, domain: &str) -> String {
         base("bitcoin") + &client(slug, addr, domain)
+    }
+
+    #[test]
+    fn gate_binds_to_gate_ip_by_default() {
+        let c = load_str(&base("bitcoin")).unwrap();
+        assert_eq!(c.gate_bind_ip(), "192.168.1.10".parse::<IpAddr>().unwrap());
+    }
+    #[test]
+    fn gate_bind_can_be_overridden_and_garbage_is_rejected() {
+        let c = load_str(&format!("{}gate_bind = \"10.0.0.5\"\n", base("bitcoin"))).unwrap();
+        assert_eq!(c.gate_bind_ip(), "10.0.0.5".parse::<IpAddr>().unwrap());
+        assert!(load_str(&format!("{}gate_bind = \"not-an-ip\"\n", base("bitcoin"))).is_err());
     }
 
     #[test]
