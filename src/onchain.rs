@@ -77,21 +77,61 @@ impl Esplora {
     }
 }
 
-#[async_trait]
-impl ChainSource for Esplora {
-    async fn incoming(&self, address: &str) -> Result<Vec<Incoming>> {
-        let txs: Vec<Tx> = self
-            .http
-            .get(format!("{}/address/{}/txs", self.base, address))
+/// Esplora returns at most this many confirmed txs per page.
+const PAGE: usize = 25;
+/// Upper bound on confirmed-history pages fetched per address.
+const MAX_PAGES: usize = 20;
+
+impl Esplora {
+    async fn get_txs(&self, url: String) -> Result<Vec<Tx>> {
+        self.http
+            .get(url)
             .send()
             .await?
             .error_for_status()?
             .json()
             .await
-            .context("unexpected esplora response")?;
+            .context("unexpected esplora response")
+    }
+
+    /// Mempool txs plus confirmed history, paginated via `/txs/chain/{last_txid}`.
+    async fn all_txs(&self, address: &str) -> Result<Vec<Tx>> {
+        let mut txs = self
+            .get_txs(format!("{}/address/{}/txs", self.base, address))
+            .await?;
+        let mut confirmed: Vec<&Tx> = txs.iter().filter(|t| t.status.confirmed).collect();
+        let mut last = confirmed.last().map(|t| t.txid.clone());
+        let mut full = confirmed.len() >= PAGE;
+        confirmed.clear();
+        let mut pages = 1;
+        while full && pages < MAX_PAGES {
+            let Some(after) = last.take() else { break };
+            let page = self
+                .get_txs(format!(
+                    "{}/address/{}/txs/chain/{}",
+                    self.base, address, after
+                ))
+                .await?;
+            full = page.len() >= PAGE;
+            last = page.last().map(|t| t.txid.clone());
+            txs.extend(page);
+            pages += 1;
+        }
+        Ok(txs)
+    }
+}
+
+#[async_trait]
+impl ChainSource for Esplora {
+    async fn incoming(&self, address: &str) -> Result<Vec<Incoming>> {
+        let txs = self.all_txs(address).await?;
+        let mut seen = std::collections::HashSet::new();
         let mut tip: Option<u64> = None;
         let mut out = Vec::new();
         for tx in txs {
+            if !seen.insert(tx.txid.clone()) {
+                continue;
+            }
             let sats: u64 = tx
                 .vout
                 .iter()
@@ -208,6 +248,69 @@ mod tests {
         let s = server("100\n").await;
         let v = Esplora::new(&s.uri()).incoming(ADDR).await.unwrap();
         assert_eq!(find(&v, "0001").unwrap().confirmations, 3);
+    }
+
+    fn page_json(prefix: &str, n: usize, height: u64) -> String {
+        let txs: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    r#"{{"txid":"{prefix}{i:04}","vout":[{{"scriptpubkey_address":"{ADDR}","value":1000}}],"status":{{"confirmed":true,"block_height":{height}}}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", txs.join(","))
+    }
+
+    #[tokio::test]
+    async fn paginates_confirmed_txs() {
+        let s = MockServer::start().await;
+        // first page: 25 confirmed -> must ask for the next page after the last txid
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{ADDR}/txs")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(page_json("a", 25, 90), "application/json"),
+            )
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{ADDR}/txs/chain/a0024")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(page_json("b", 3, 80), "application/json"),
+            )
+            .expect(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("100"))
+            .mount(&s)
+            .await;
+        let v = Esplora::new(&s.uri()).incoming(ADDR).await.unwrap();
+        assert_eq!(v.len(), 28);
+        assert_eq!(find(&v, "b0002").unwrap().confirmations, 21);
+    }
+
+    #[tokio::test]
+    async fn short_first_page_does_not_paginate() {
+        let s = server("100").await;
+        // server() mounts no /txs/chain route; an extra request would 404 -> Err
+        assert!(Esplora::new(&s.uri()).incoming(ADDR).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn tip_error_is_err() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{ADDR}/txs")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(FIXTURE, "application/json"))
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&s)
+            .await;
+        assert!(Esplora::new(&s.uri()).incoming(ADDR).await.is_err());
     }
 
     #[tokio::test]
