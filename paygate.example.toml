@@ -1,0 +1,26 @@
+# Příklad konfigurace. Skutečný soubor je /etc/paygate.toml (mimo git).
+# NEXTDNS_API_KEY patří jen do prostředí (/etc/paygate.env), nikdy sem.
+listen = "0.0.0.0:8080"
+site_dir = "site"
+db_path = "paygate.db"
+allowed_origins = []
+
+[chain]
+network = "bitcoin"
+esplora_url = "https://mempool.space/api"
+min_confirmations = 0
+poll_seconds = 30
+
+[nextdns]
+profile = "e5837e"
+gate_ip = "192.168.1.10"   # LAN nebo Tailscale IP stroje s bránou
+dry_run = false
+
+[[clients]]
+slug = "replace-me-0123456789ab"  # openssl rand -hex 8 (min. 12 znaků)
+label = "Test"
+# Veřejná testovací adresa z BIP84 vektoru – v produkci nahradit vlastní novou adresou.
+address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+domains = ["paygate-test.example"]
+price_sats_per_hour = 1000
+min_sats = 500
