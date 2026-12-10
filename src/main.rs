@@ -11,6 +11,8 @@ mod ledger;
 mod nextdns;
 #[allow(dead_code)]
 mod onchain;
+#[allow(dead_code)]
+mod watcher;
 
 use anyhow::{bail, Context, Result};
 use std::path::Path;

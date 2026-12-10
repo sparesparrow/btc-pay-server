@@ -67,28 +67,30 @@ impl NextDns {
             Ok(rewrites) => rewrites,
             Err(e) => return vec![format!("{}: cannot list rewrites: {e:#}", domains.join(", "))],
         };
-        let is_gate = |rewrite: &Rewrite| rewrite.content.parse() == Ok(gate_ip);
-
+        // Plain loops: a lazy iterator held across `.await` makes the future unspawnable.
         let mut failures = Vec::new();
         for domain in domains {
-            let mut same_name = rewrites
+            let same_name: Vec<&Rewrite> = rewrites
                 .iter()
                 .filter(|r| normalize_domain(&r.name) == *domain)
-                .peekable();
+                .collect();
             if open {
-                // Rewrites pointing elsewhere are not ours and stay.
-                for rewrite in same_name.filter(|r| is_gate(r)) {
+                for rewrite in same_name {
+                    // Rewrites pointing elsewhere are not ours and stay.
+                    if !rewrite.points_to(gate_ip) {
+                        continue;
+                    }
                     let target = format!("{path}/{}", rewrite.id);
                     if let Err(e) = self.call(Method::DELETE, &target, None).await {
                         failures.push(format!("{domain}: {e:#}"));
                     }
                 }
-            } else if same_name.peek().is_none() {
+            } else if same_name.is_empty() {
                 let body = json!({"name": domain, "content": gate_ip.to_string()});
                 if let Err(e) = self.call(Method::POST, &path, Some(body)).await {
                     failures.push(format!("{domain}: {e:#}"));
                 }
-            } else if !same_name.any(is_gate) {
+            } else if !same_name.iter().any(|r| r.points_to(gate_ip)) {
                 warn!("{domain} has a rewrite to another target, the gate page is not shown");
             }
         }
@@ -111,7 +113,10 @@ impl NextDns {
     /// Closes every client without an open window, whatever NextDNS has now.
     pub async fn ensure_closed_on_start(&self, cfg: &Config, open_slugs: &[String]) -> Result<()> {
         let mut failures = Vec::new();
-        for client in cfg.clients.iter().filter(|c| !open_slugs.contains(&c.slug)) {
+        for client in &cfg.clients {
+            if open_slugs.contains(&client.slug) {
+                continue;
+            }
             if let Err(e) = self.apply(client, false, cfg.nextdns.gate_ip).await {
                 failures.push(format!("{e:#}"));
             }
@@ -209,6 +214,12 @@ struct Rewrite {
     name: String,
     #[serde(default)]
     content: String,
+}
+
+impl Rewrite {
+    fn points_to(&self, ip: IpAddr) -> bool {
+        self.content.parse() == Ok(ip)
+    }
 }
 
 #[derive(Deserialize)]
