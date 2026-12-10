@@ -9,6 +9,8 @@ mod ledger;
 mod nextdns;
 #[allow(dead_code)]
 mod onchain;
+#[allow(dead_code)]
+mod watcher;
 
 use std::path::PathBuf;
 
