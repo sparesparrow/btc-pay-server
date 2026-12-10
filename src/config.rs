@@ -183,7 +183,7 @@ impl Config {
             if c.price_sats_per_hour == 0 {
                 bail!("price_sats_per_hour must be > 0 (client {})", c.slug);
             }
-            Address::from_str(&c.address)
+            let addr = Address::from_str(c.address.trim())
                 .map_err(|e| anyhow!("invalid address for client {}: {e}", c.slug))?
                 .require_network(network)
                 .map_err(|e| {
@@ -193,6 +193,8 @@ impl Config {
                         self.chain.network
                     )
                 })?;
+            // Canonical form (lowercase bech32) so it matches what Esplora returns.
+            c.address = addr.to_string();
             if c.domains.is_empty() {
                 bail!("client {} needs at least one domain", c.slug);
             }
@@ -320,6 +322,16 @@ min_sats = 500
         assert!(err(&one("has/slash/chars", ADDR, "a.example")).contains("slug"));
         assert!(err(&one("has space chars", ADDR, "a.example")).contains("slug"));
         assert!(load_str(&one("Ab-_1234567890", ADDR, "a.example")).is_ok());
+    }
+
+    #[test]
+    fn uppercase_bech32_address_is_normalized() {
+        let cfg = load_str(&one("abcdefghijkl", &ADDR.to_uppercase(), "a.example")).unwrap();
+        assert_eq!(cfg.clients[0].address, ADDR);
+        let dup = base("bitcoin")
+            + &client("abcdefghijkl", ADDR, "a.example")
+            + &client("mnopqrstuvwx", &ADDR.to_uppercase(), "b.example");
+        assert!(err(&dup).contains("duplicate"));
     }
 
     #[test]
