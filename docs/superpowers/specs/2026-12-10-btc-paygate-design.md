@@ -94,7 +94,7 @@ Výsledek je testovací matice zařízení × varianta; volba varianty proběhne
 
 - Jazyk backendu: Rust (navazuje na `btc-pay-server`); rozpracovaný náčrt ve větvi se přepracuje.
 - Adresy: vlastník vloží do konfigurace pro každého klienta jednu příjmovou adresu z libovolné své peněženky (doporučeno nová, nepoužitá adresa; bc1…). Brána ověří formát a síť.
-- Ověřování přes Esplora (`https://mempool.space/api`), `min_confirmations` konfigurovatelné, výchozí 0.
+- Ověřování přes Esplora (`https://mempool.space/api`), `min_confirmations` konfigurovatelné, výchozí 1 (0 jen vědomě: nepotvrzenou platbu jde přebít přes RBF).
 - Slug klienta je náhodný token (např. `k7f3q9…`), ne jméno – URL nic neprozradí a nejde hádat.
 
 ## Ponecháno na implementaci
