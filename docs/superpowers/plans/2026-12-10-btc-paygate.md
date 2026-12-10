@@ -45,8 +45,8 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 2. Restart démona při otevřeném okně → okno se po restartu zavře ve správný čas a NextDNS se vrátí. *(Task 5, `restart_keeps_window_and_closes_later`)*
 3. NextDNS vrátí 5xx/timeout → okno zůstane „neaplikované“ a zkusí se znovu; při 404 u domény se chyba zaloguje s názvem domény a ostatní akce proběhnou. *(Task 4 + Task 5, `retries_after_nextdns_error`)*
 4. Esplora nedostupná nebo vrátí nesmysl → žádné připsání, žádný pád smyčky. *(Task 5, `chain_error_credits_nothing`)*
-6. CA nesmí umět podepsat nic mimo domény klientů, ani když by někdo ukradl `ca.key`. *(Task 7b, `ca_has_critical_name_constraints_for_client_domains`)*
 5. Platba přijde ve chvíli, kdy se okno zavírá → okno se znovu otevře (NextDNS znovu aplikováno). *(Task 5, `payment_during_close_reopens`)*
+6. CA nesmí umět podepsat nic mimo domény klientů, ani když by někdo ukradl `ca.key`. *(Task 7b, `ca_has_critical_name_constraints_for_client_domains`)*
 
 ---
 
