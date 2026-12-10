@@ -1,1 +1,7 @@
 /target
+/paygate.toml
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env

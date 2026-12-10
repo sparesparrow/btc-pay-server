@@ -1,0 +1,33 @@
+# Example configuration. Copy to paygate.toml (git-ignored) and edit.
+# NEXTDNS_API_KEY is read from the environment only, never put it here.
+# Never put a private key, WIF, xprv or seed words here; only receiving addresses.
+
+listen = "0.0.0.0:8080"
+site_dir = "site"
+db_path = "paygate.db"
+# public_status_url = "https://example.invalid"
+allowed_origins = []
+
+[chain]
+network = "bitcoin"
+esplora_url = "https://mempool.space/api"
+min_confirmations = 0
+poll_seconds = 30
+
+[nextdns]
+profile = "e5837e"
+gate_ip = "192.168.1.10"
+dry_run = false
+
+[[clients]]
+slug = "k7f3q9x2m4aa"
+label = "Test"
+# WARNING: this is the publicly known BIP84 test-vector address. It is for this
+# example only. Replace it with a fresh address from the owner's own wallet
+# before production, and never fund this one.
+address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+domains = ["paygate-test.example"]
+mode = "rewrite_to_gate"
+price_sats_per_hour = 1000
+min_sats = 500
+links = []

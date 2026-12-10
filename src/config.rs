@@ -1,147 +1,356 @@
-use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
-use std::path::Path;
+use anyhow::{anyhow, bail, Context, Result};
+use bitcoin::{Address, Network};
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default = "default_listen")]
     pub listen: String,
-    #[serde(default = "default_web_dir")]
-    pub web_dir: String,
+    #[serde(default = "default_site_dir")]
+    pub site_dir: PathBuf,
     #[serde(default = "default_db_path")]
-    pub db_path: String,
-    /// Extra origins allowed to call the API from a browser (GitHub Pages, Vercel).
+    pub db_path: PathBuf,
+    #[serde(default)]
+    pub public_status_url: Option<String>,
     #[serde(default)]
     pub allowed_origins: Vec<String>,
-    pub tiers: Vec<Tier>,
+    pub chain: ChainConfig,
+    pub nextdns: NextDnsConfig,
     #[serde(default)]
-    pub onchain: Option<OnchainConfig>,
-    #[serde(default)]
-    pub lightning: Option<LightningConfig>,
-    #[serde(default)]
-    pub triggers: Triggers,
-    #[serde(default)]
-    pub dev: DevConfig,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Tier {
-    pub id: String,
-    pub label: String,
-    pub minutes: i64,
-    pub price_sats: u64,
+    pub clients: Vec<Client>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct OnchainConfig {
-    #[serde(default = "yes")]
-    pub enabled: bool,
-    /// "bitcoin", "testnet", "testnet4", "signet" or "regtest"
+pub struct ChainConfig {
     #[serde(default = "default_network")]
     pub network: String,
-    /// Account-level extended PUBLIC key (xpub/zpub/tpub/vpub). Never a private key.
-    pub xpub: String,
     #[serde(default = "default_esplora")]
     pub esplora_url: String,
-    /// 0 = accept as soon as the payment is seen in the mempool.
     #[serde(default)]
     pub min_confirmations: u32,
-    #[serde(default = "default_onchain_expiry")]
-    pub invoice_minutes: i64,
+    #[serde(default = "default_poll")]
+    pub poll_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct LightningConfig {
-    #[serde(default = "yes")]
-    pub enabled: bool,
-    /// LNbits instance, e.g. https://legend.lnbits.com
-    pub lnbits_url: String,
-    /// Invoice/read key. Prefer the LNBITS_INVOICE_KEY environment variable.
+pub struct NextDnsConfig {
+    #[serde(default = "default_profile")]
+    pub profile: String,
     #[serde(default)]
-    pub invoice_key: Option<String>,
-    #[serde(default = "default_ln_expiry")]
-    pub invoice_minutes: i64,
+    pub dry_run: bool,
+    /// LAN or Tailscale IP of the gate that serves the replacement page.
+    pub gate_ip: IpAddr,
 }
 
-/// What happens when the window opens or closes. Every entry runs; failures are logged and retried.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Triggers {
-    #[serde(default)]
-    pub on_open: Vec<Trigger>,
-    #[serde(default)]
-    pub on_close: Vec<Trigger>,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    RewriteToGate,
+    DenylistPause,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Trigger {
-    /// POST JSON {event, open_until, invoice_id} to a URL (Tasker/Join, n8n, Home Assistant, your own tool...)
-    Webhook {
-        url: String,
-        #[serde(default)]
-        headers: Vec<(String, String)>,
-    },
-    /// Run a program with arguments. Env PAYGATE_EVENT, PAYGATE_OPEN_UNTIL are set.
-    Command { program: String, #[serde(default)] args: Vec<String> },
+pub struct Link {
+    pub title: String,
+    pub url: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct DevConfig {
-    /// Enables POST /api/invoice/{id}/mock-pay. Never turn on in production.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Client {
+    pub slug: String,
+    pub label: String,
+    pub address: String,
+    pub domains: Vec<String>,
     #[serde(default)]
-    pub mock_payments: bool,
+    pub mode: Mode,
+    pub price_sats_per_hour: u64,
+    pub min_sats: u64,
+    #[serde(default)]
+    pub links: Vec<Link>,
+    #[serde(default)]
+    pub webhook: Option<String>,
 }
 
-fn yes() -> bool { true }
-fn default_listen() -> String { "0.0.0.0:8080".into() }
-fn default_web_dir() -> String { "web".into() }
-fn default_db_path() -> String { "paygate.db".into() }
-fn default_network() -> String { "bitcoin".into() }
-fn default_esplora() -> String { "https://mempool.space/api".into() }
-fn default_onchain_expiry() -> i64 { 60 }
-fn default_ln_expiry() -> i64 { 15 }
+fn default_listen() -> String {
+    "0.0.0.0:8080".into()
+}
+fn default_site_dir() -> PathBuf {
+    "site".into()
+}
+fn default_db_path() -> PathBuf {
+    "paygate.db".into()
+}
+fn default_network() -> String {
+    "bitcoin".into()
+}
+fn default_esplora() -> String {
+    "https://mempool.space/api".into()
+}
+fn default_poll() -> u64 {
+    30
+}
+fn default_profile() -> String {
+    "e5837e".into()
+}
+
+pub fn parse_network(s: &str) -> Result<Network> {
+    Ok(match s {
+        "bitcoin" | "mainnet" => Network::Bitcoin,
+        "testnet" => Network::Testnet,
+        "testnet4" => Network::Testnet4,
+        "signet" => Network::Signet,
+        "regtest" => Network::Regtest,
+        other => bail!("unknown network {other}"),
+    })
+}
+
+/// Lowercase, trimmed, without trailing dots.
+pub fn normalize_domain(d: &str) -> String {
+    d.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// True when a string looks like a WIF key, an extended private key or a seed phrase.
+fn looks_private(s: &str) -> bool {
+    let s = s.trim();
+    let b58 = |t: &str| t.chars().all(|c| BASE58.contains(c));
+    if ["xprv", "yprv", "zprv", "tprv", "uprv", "vprv", "Yprv", "Zprv"]
+        .iter()
+        .any(|p| s.starts_with(p))
+        && s.len() >= 100
+        && b58(s)
+    {
+        return true;
+    }
+    // WIF: 51 chars starting with 5 / 9 (uncompressed), 52 with K / L / c (compressed).
+    let c = s.chars().next().unwrap_or(' ');
+    if b58(s) && ((s.len() == 51 && matches!(c, '5' | '9')) || (s.len() == 52 && matches!(c, 'K' | 'L' | 'c'))) {
+        return true;
+    }
+    let words: Vec<&str> = s.split_whitespace().collect();
+    words.len() >= 12 && words.iter().all(|w| w.len() >= 3 && w.chars().all(|c| c.is_ascii_lowercase()))
+}
+
+fn scan_private(v: &toml::Value) -> bool {
+    match v {
+        toml::Value::String(s) => looks_private(s),
+        toml::Value::Array(a) => a.iter().any(scan_private),
+        toml::Value::Table(t) => t.iter().any(|(k, v)| looks_private(k) || scan_private(v)),
+        _ => false,
+    }
+}
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&text).context("invalid config")?;
-        if let Some(ln) = cfg.lightning.as_mut() {
-            if let Ok(k) = std::env::var("LNBITS_INVOICE_KEY") {
-                ln.invoice_key = Some(k);
-            }
+        let raw: toml::Value = toml::from_str(&text).context("invalid config")?;
+        if scan_private(&raw) {
+            bail!("config contains something that looks like PRIVATE key material (WIF, xprv or seed words); the server must only hold receiving addresses");
         }
+        let mut cfg: Config = raw.try_into().context("invalid config")?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    fn validate(&self) -> Result<()> {
-        if self.tiers.is_empty() {
-            bail!("at least one [[tiers]] entry is required");
-        }
-        for t in &self.tiers {
-            if t.minutes <= 0 || t.price_sats == 0 {
-                bail!("tier {} needs minutes > 0 and price_sats > 0", t.id);
+    fn validate(&mut self) -> Result<()> {
+        let network = parse_network(&self.chain.network)?;
+        let mut slugs = HashSet::new();
+        let mut addrs = HashSet::new();
+        let mut domains = HashSet::new();
+        for c in &mut self.clients {
+            let ok_slug = c.slug.len() >= 12
+                && c.slug.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+            if !ok_slug {
+                bail!("slug must be url-safe ([A-Za-z0-9_-]) and at least 12 characters (client {:?})", c.label);
             }
-        }
-        if !self.onchain_enabled() && !self.lightning_enabled() && !self.dev.mock_payments {
-            bail!("enable [onchain] or [lightning] (or dev.mock_payments for testing)");
-        }
-        if let Some(ln) = &self.lightning {
-            if ln.enabled && ln.invoice_key.as_deref().unwrap_or("").is_empty() {
-                bail!("lightning enabled but no LNBITS_INVOICE_KEY set");
+            if c.price_sats_per_hour == 0 {
+                bail!("price_sats_per_hour must be > 0 (client {})", c.slug);
+            }
+            Address::from_str(&c.address)
+                .map_err(|e| anyhow!("invalid address for client {}: {e}", c.slug))?
+                .require_network(network)
+                .map_err(|e| anyhow!("address of client {} does not match network {}: {e}", c.slug, self.chain.network))?;
+            if c.domains.is_empty() {
+                bail!("client {} needs at least one domain", c.slug);
+            }
+            for d in &mut c.domains {
+                *d = normalize_domain(d);
+                if d.is_empty() || d.contains(['/', ' ', ':']) {
+                    bail!("invalid domain {d:?} for client {}", c.slug);
+                }
+                if !domains.insert(d.clone()) {
+                    bail!("duplicate domain {d}");
+                }
+            }
+            if !slugs.insert(c.slug.clone()) {
+                bail!("duplicate slug {}", c.slug);
+            }
+            if !addrs.insert(c.address.clone()) {
+                bail!("duplicate address {}", c.address);
             }
         }
         Ok(())
     }
 
-    pub fn onchain_enabled(&self) -> bool {
-        self.onchain.as_ref().map(|o| o.enabled).unwrap_or(false)
+    /// Finds the client owning `host` (port and trailing dot ignored, case-insensitive).
+    pub fn client_for_host(&self, host: &str) -> Option<&Client> {
+        let h = host.trim();
+        let h = match h.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+            _ => h,
+        };
+        let h = normalize_domain(h);
+        if h.is_empty() {
+            return None;
+        }
+        self.clients.iter().find(|c| c.domains.contains(&h))
     }
-    pub fn lightning_enabled(&self) -> bool {
-        self.lightning.as_ref().map(|l| l.enabled).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDR: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+    const ADDR2: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+    const TESTNET_ADDR: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+
+    fn client(slug: &str, addr: &str, domain: &str) -> String {
+        format!(
+            r#"
+[[clients]]
+slug = "{slug}"
+label = "Test {slug}"
+address = "{addr}"
+domains = ["{domain}"]
+price_sats_per_hour = 1000
+min_sats = 500
+"#
+        )
     }
-    pub fn tier(&self, id: &str) -> Option<&Tier> {
-        self.tiers.iter().find(|t| t.id == id)
+
+    fn base(network: &str) -> String {
+        format!(
+            "[chain]\nnetwork = \"{network}\"\n[nextdns]\ngate_ip = \"192.168.1.10\"\n"
+        )
+    }
+
+    fn load_str(text: &str) -> Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("paygate.toml");
+        std::fs::write(&p, text).unwrap();
+        Config::load(&p)
+    }
+
+    fn err(text: &str) -> String {
+        format!("{:#}", load_str(text).unwrap_err())
+    }
+
+    fn one(slug: &str, addr: &str, domain: &str) -> String {
+        base("bitcoin") + &client(slug, addr, domain)
+    }
+
+    #[test]
+    fn loads_example_config() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("paygate.example.toml");
+        let cfg = Config::load(&p).unwrap();
+        assert_eq!(cfg.clients.len(), 1);
+        assert_eq!(cfg.nextdns.profile, "e5837e");
+        assert_eq!(cfg.clients[0].mode, Mode::RewriteToGate);
+        assert_eq!(cfg.chain.poll_seconds, 30);
+    }
+
+    #[test]
+    fn defaults_apply() {
+        let cfg = load_str(&one("abcdefghijkl", ADDR, "a.example")).unwrap();
+        assert_eq!(cfg.chain.esplora_url, "https://mempool.space/api");
+        assert_eq!(cfg.chain.min_confirmations, 0);
+        assert_eq!(cfg.chain.poll_seconds, 30);
+        assert_eq!(cfg.nextdns.profile, "e5837e");
+        assert!(!cfg.nextdns.dry_run);
+    }
+
+    #[test]
+    fn rejects_duplicate_slug_address_or_domain() {
+        let b = base("bitcoin");
+        let dup_slug = b.clone()
+            + &client("abcdefghijkl", ADDR, "a.example")
+            + &client("abcdefghijkl", ADDR2, "b.example");
+        assert!(err(&dup_slug).contains("duplicate"));
+        let dup_addr = b.clone()
+            + &client("abcdefghijkl", ADDR, "a.example")
+            + &client("mnopqrstuvwx", ADDR, "b.example");
+        assert!(err(&dup_addr).contains("duplicate"));
+        let dup_dom = b
+            + &client("abcdefghijkl", ADDR, "a.example")
+            + &client("mnopqrstuvwx", ADDR2, "A.Example.");
+        assert!(err(&dup_dom).contains("duplicate"));
+    }
+
+    #[test]
+    fn rejects_zero_price() {
+        let t = one("abcdefghijkl", ADDR, "a.example").replace("= 1000", "= 0");
+        assert!(err(&t).contains("price"));
+    }
+
+    #[test]
+    fn slug_must_be_url_safe_min_12_chars() {
+        assert!(err(&one("short", ADDR, "a.example")).contains("slug"));
+        assert!(err(&one("has/slash/chars", ADDR, "a.example")).contains("slug"));
+        assert!(err(&one("has space chars", ADDR, "a.example")).contains("slug"));
+        assert!(load_str(&one("Ab-_1234567890", ADDR, "a.example")).is_ok());
+    }
+
+    #[test]
+    fn rejects_wrong_network_address() {
+        assert!(load_str(&one("abcdefghijkl", TESTNET_ADDR, "a.example")).is_err());
+        let t = base("testnet") + &client("abcdefghijkl", TESTNET_ADDR, "a.example");
+        assert!(load_str(&t).is_ok());
+        assert!(load_str(&one("abcdefghijkl", "not-an-address", "a.example")).is_err());
+    }
+
+    #[test]
+    fn rejects_private_material() {
+        // Obvious dummies: structurally WIF/xprv-like or 12 words, not real keys.
+        let wif_k = format!("K{}", "1".repeat(51));
+        let wif_l = format!("L{}", "2".repeat(51));
+        let wif_5 = format!("5{}", "3".repeat(50));
+        let xprv = format!("xprv{}", "A".repeat(107));
+        let seed = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        for bad in [wif_k, wif_l, wif_5, xprv, seed.to_string()] {
+            let t = one("abcdefghijkl", ADDR, "a.example")
+                .replace("Test abcdefghijkl", &bad);
+            let e = err(&t);
+            assert!(e.contains("PRIVATE"), "{bad}: {e}");
+            assert!(!e.contains(&bad), "error must not echo the secret");
+        }
+        let t = format!("{}\nnote = \"{}\"\n", one("abcdefghijkl", ADDR, "a.example"), "xprv".to_string() + &"B".repeat(100));
+        assert!(err(&t).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn normalizes_domains() {
+        let cfg = load_str(&one("abcdefghijkl", ADDR, "YouTube.com.")).unwrap();
+        assert_eq!(cfg.clients[0].domains, vec!["youtube.com"]);
+        let cfg = load_str(&one("abcdefghijkl", ADDR, "www.youtube.com")).unwrap();
+        assert_eq!(cfg.clients[0].domains, vec!["www.youtube.com"]);
+    }
+
+    #[test]
+    fn client_for_host_matches_domain() {
+        let cfg = load_str(&one("abcdefghijkl", ADDR, "YouTube.com.")).unwrap();
+        assert!(cfg.client_for_host("youtube.com").is_some());
+        assert!(cfg.client_for_host("YouTube.com:80").is_some());
+        assert!(cfg.client_for_host("youtube.com.").is_some());
+        assert!(cfg.client_for_host("other.com").is_none());
+        assert!(cfg.client_for_host("notyoutube.com").is_none());
+        assert!(cfg.client_for_host("").is_none());
     }
 }
