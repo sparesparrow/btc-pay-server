@@ -39,17 +39,30 @@ async fn status(state: web::Data<State>, slug: web::Path<String>) -> HttpRespons
     }
 }
 
+/// Base URL of the gate by IP, so the target is never a gated host.
+pub fn gate_base(cfg: &Config) -> String {
+    match cfg.nextdns.gate_ip {
+        std::net::IpAddr::V4(ip) => format!("http://{ip}"),
+        std::net::IpAddr::V6(ip) => format!("http://[{ip}]"),
+    }
+}
+
+/// Client page URL (the gate serves it on any path).
+pub fn page_url(cfg: &Config, slug: &str) -> String {
+    format!("{}/{slug}/", gate_base(cfg))
+}
+
+/// Status endpoint URL for a client.
+pub fn status_url(cfg: &Config, slug: &str) -> String {
+    format!("{}/api/status/{slug}", gate_base(cfg))
+}
+
 /// Options prefill for the browser extension: only this client's own data.
 async fn client_info(state: web::Data<State>, slug: web::Path<String>) -> HttpResponse {
     let Some(c) = state.cfg.clients.iter().find(|c| c.slug == *slug) else {
         return HttpResponse::NotFound().finish();
     };
-    // The gate serves the client page on any path; use its IP so the target is never a gated host.
-    let host = match state.cfg.nextdns.gate_ip {
-        std::net::IpAddr::V4(ip) => ip.to_string(),
-        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
-    };
-    let page_url = format!("http://{host}/{}/", c.slug);
+    let page_url = page_url(&state.cfg, &c.slug);
     HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoStore]))
         .json(serde_json::json!({ "domains": c.domains, "page_url": page_url }))

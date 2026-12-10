@@ -15,13 +15,14 @@ mod sitegen;
 mod http;
 mod ca;
 mod tls;
+mod tasker;
 
 use std::path::PathBuf;
 
 use config::Config;
 
 fn usage() -> ! {
-    eprintln!("usage: paygate gen | serve | check-nextdns | ca init | ca export [--config paygate.toml]");
+    eprintln!("usage: paygate gen | serve | check-nextdns | ca init | ca export | tasker --slug S --apps a,b [--config paygate.toml]");
     std::process::exit(64);
 }
 
@@ -37,6 +38,9 @@ fn parse_args(args: &[String]) -> Option<(String, PathBuf)> {
     while let Some(a) = rest.next() {
         match a.as_str() {
             "--config" => path = PathBuf::from(rest.next()?),
+            "--slug" | "--apps" if cmd == "tasker" => {
+                rest.next()?;
+            }
             _ => return None,
         }
     }
@@ -236,6 +240,32 @@ fn main() {
         if let Ok(fp) = ca::fingerprint(&cfg.ca_dir) {
             eprintln!("SHA-256 fingerprint: {fp}");
         }
+        std::process::exit(0);
+    }
+    if cmd == "tasker" {
+        let flag = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        let (Some(slug), Some(apps)) = (flag("--slug"), flag("--apps")) else {
+            usage()
+        };
+        if !cfg.clients.iter().any(|c| c.slug == slug) {
+            eprintln!("error: unknown slug {slug}");
+            std::process::exit(1);
+        }
+        let apps: Vec<String> = apps
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(String::from)
+            .collect();
+        print!(
+            "{}",
+            tasker::project_xml(&http::status_url(&cfg, &slug), &http::page_url(&cfg, &slug), &apps)
+        );
         std::process::exit(0);
     }
     if cmd == "gen" {
