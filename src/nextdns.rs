@@ -103,7 +103,7 @@ impl NextDns {
             .collect())
     }
 
-    pub async fn apply(&self, client: &Client, open: bool, gate_ip: IpAddr) -> Result<()> {
+    pub async fn apply(&self, client: &Client, open: bool, gate_ips: &[IpAddr]) -> Result<()> {
         if self.dry_run {
             log::info!(
                 "dry-run: would set client {} {} ({:?})",
@@ -120,17 +120,19 @@ impl NextDns {
                     Ok(r) => r,
                     Err(e) => bail!("listing rewrites failed: {e:#}"),
                 };
-                let ip = gate_ip.to_string();
                 for d in &client.domains {
-                    let res = if open {
-                        self.delete_own(&existing, d, &ip).await
-                    } else if existing.iter().any(|r| &r.name == d) {
-                        Ok(())
-                    } else {
-                        self.create(d, &ip).await
-                    };
-                    if let Err(e) = res {
-                        errors.push(format!("{d}: {e:#}"));
+                    for gate_ip in gate_ips {
+                        let ip = gate_ip.to_string();
+                        let res = if open {
+                            self.delete_own(&existing, d, &ip).await
+                        } else if existing.iter().any(|r| &r.name == d && r.content == ip) {
+                            Ok(())
+                        } else {
+                            self.create(d, &ip).await
+                        };
+                        if let Err(e) = res {
+                            errors.push(format!("{d} ({ip}): {e:#}"));
+                        }
                     }
                 }
             }
@@ -242,7 +244,7 @@ impl NextDns {
         for c in &cfg.clients {
             let open = open_slugs.iter().any(|s| s == &c.slug);
             if let Err(e) = self
-                .apply(c, open, cfg.nextdns.gate_ip)
+                .apply(c, open, &cfg.nextdns.gate_ips)
                 .await
                 .context(c.slug.clone())
             {
@@ -306,7 +308,100 @@ mod tests {
             .mount(&s)
             .await;
         nd(&s, false)
-            .apply(&client(Mode::RewriteToGate, &["a.example"]), false, gate())
+            .apply(
+                &client(Mode::RewriteToGate, &["a.example"]),
+                false,
+                &[gate()],
+            )
+            .await
+            .unwrap();
+    }
+
+    const GATE2: &str = "100.64.0.7";
+
+    fn gates() -> Vec<IpAddr> {
+        vec![GATE.parse().unwrap(), GATE2.parse().unwrap()]
+    }
+
+    #[tokio::test]
+    async fn close_creates_one_rewrite_per_domain_and_gate_ip() {
+        let s = MockServer::start().await;
+        list(&s, serde_json::json!({"data": []})).await;
+        Mock::given(method("POST"))
+            .and(path("/profiles/p1/rewrites"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":{"id":"r"}})),
+            )
+            .expect(4)
+            .mount(&s)
+            .await;
+        nd(&s, false)
+            .apply(
+                &client(Mode::RewriteToGate, &["a.example", "b.example"]),
+                false,
+                &gates(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_adds_only_missing_gate_ip() {
+        let s = MockServer::start().await;
+        list(
+            &s,
+            serde_json::json!({"data":[{"id":"r1","name":"a.example","content":GATE}]}),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/profiles/p1/rewrites"))
+            .and(body_json(
+                serde_json::json!({"name":"a.example","content":GATE2}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":{"id":"r2"}})),
+            )
+            .expect(1)
+            .mount(&s)
+            .await;
+        nd(&s, false)
+            .apply(
+                &client(Mode::RewriteToGate, &["a.example"]),
+                false,
+                &gates(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_deletes_all_gate_ip_rewrites_of_client() {
+        let s = MockServer::start().await;
+        list(
+            &s,
+            serde_json::json!({"data":[
+                {"id":"m1","name":"a.example","content":GATE},
+                {"id":"m2","name":"a.example","content":GATE2},
+                {"id":"foreign","name":"a.example","content":"10.9.9.9"}
+            ]}),
+        )
+        .await;
+        for id in ["m1", "m2"] {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/profiles/p1/rewrites/{id}")))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(&s)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path("/profiles/p1/rewrites/foreign"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&s)
+            .await;
+        nd(&s, false)
+            .apply(&client(Mode::RewriteToGate, &["a.example"]), true, &gates())
             .await
             .unwrap();
     }
@@ -325,7 +420,11 @@ mod tests {
             .mount(&s)
             .await;
         nd(&s, false)
-            .apply(&client(Mode::RewriteToGate, &["a.example"]), false, gate())
+            .apply(
+                &client(Mode::RewriteToGate, &["a.example"]),
+                false,
+                &[gate()],
+            )
             .await
             .unwrap();
     }
@@ -354,7 +453,11 @@ mod tests {
             .mount(&s)
             .await;
         nd(&s, false)
-            .apply(&client(Mode::RewriteToGate, &["a.example"]), true, gate())
+            .apply(
+                &client(Mode::RewriteToGate, &["a.example"]),
+                true,
+                &[gate()],
+            )
             .await
             .unwrap();
     }
@@ -370,7 +473,11 @@ mod tests {
             .mount(&s)
             .await;
         nd(&s, false)
-            .apply(&client(Mode::DenylistPause, &["a.example"]), true, gate())
+            .apply(
+                &client(Mode::DenylistPause, &["a.example"]),
+                true,
+                &[gate()],
+            )
             .await
             .unwrap();
     }
@@ -399,7 +506,7 @@ mod tests {
             .apply(
                 &client(Mode::RewriteToGate, &["bad.example", "ok.example"]),
                 false,
-                gate(),
+                &[gate()],
             )
             .await
             .unwrap_err();
@@ -428,11 +535,19 @@ mod tests {
     async fn dry_run_sends_nothing() {
         let s = MockServer::start().await;
         nd(&s, true)
-            .apply(&client(Mode::RewriteToGate, &["a.example"]), false, gate())
+            .apply(
+                &client(Mode::RewriteToGate, &["a.example"]),
+                false,
+                &[gate()],
+            )
             .await
             .unwrap();
         nd(&s, true)
-            .apply(&client(Mode::DenylistPause, &["a.example"]), true, gate())
+            .apply(
+                &client(Mode::DenylistPause, &["a.example"]),
+                true,
+                &[gate()],
+            )
             .await
             .unwrap();
         assert!(s.received_requests().await.unwrap().is_empty());

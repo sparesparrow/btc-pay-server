@@ -11,7 +11,7 @@ Binárka `paygate`:
 
 - `paygate gen` vygeneruje statické stránky do `site/` z konfigurace (`--config`, výchozí `paygate.toml`).
 - `paygate serve` běží doma (systemd). Každých `poll_seconds` stáhne příchozí transakce adres přes Esplora,
-  připíše minuty do SQLite, srovná okna s NextDNS (rewrite domén klienta na `gate_ip`) a na portu 80 vrací
+  připíše minuty do SQLite, srovná okna s NextDNS (rewrite domén klienta na každou z `gate_ips`) a na portu 80 vrací
   podle `Host` stránku klienta; jinak `site/` a `GET /api/status/{slug}`.
 - `paygate tick [--config C] [--db soubor]` udělá jeden průchod hlídače (pro plánované běhy, viz Běh v GitHub Actions).
 - `paygate check-nextdns` ověří API klíč a jeho rozsah (musí vidět jen profil `e5837e`).
@@ -73,7 +73,7 @@ sudo install -m 644 deploy/paygate.service /etc/systemd/system/paygate.service
 sudo systemctl daemon-reload && sudo systemctl enable --now paygate
 ```
 
-`gate_ip` v konfiguraci musí být dosažitelná ze zařízení: LAN IP brány doma, nebo její Tailscale IP.
+`gate_ips` v konfiguraci jsou adresy dosažitelné ze zařízení: LAN IP brány doma a/nebo její Tailscale IP (lze obě; první je primární). Starý klíč `gate_ip` zůstává podporovaný.
 
 ## Tailscale
 
