@@ -298,6 +298,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirmed_without_height_counts_as_unconfirmed() {
+        let body = format!(
+            r#"[{{"txid":"cc01","vout":[{{"scriptpubkey_address":"{ADDR}","value":5000}}],"status":{{"confirmed":true}}}}]"#
+        );
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/address/{ADDR}/txs")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&s)
+            .await;
+        // no tip route mounted: the tip must not be needed here
+        let v = Esplora::new(&s.uri()).incoming(ADDR).await.unwrap();
+        assert_eq!((v[0].sats, v[0].confirmations), (5000, 0));
+    }
+
+    #[tokio::test]
+    async fn block_above_tip_gives_zero_confirmations() {
+        // a lagging tip (load-balanced backend) must never overstate confirmations
+        let s = server("97").await;
+        let v = Esplora::new(&s.uri()).incoming(ADDR).await.unwrap();
+        assert_eq!(find(&v, "0001").unwrap().confirmations, 0);
+    }
+
+    #[tokio::test]
     async fn tip_error_is_err() {
         let s = MockServer::start().await;
         Mock::given(method("GET"))
