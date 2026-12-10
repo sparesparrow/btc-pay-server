@@ -12,7 +12,9 @@
 
 ## Jak to spustit v Claude Code
 
-V naklonovaném repu `sparesparrow/btc-pay-server`, větev `paygate-nextdns`, dej Claude Code tenhle prompt:
+**Doporučeno – tým agentů:** Opus orchestruje, Sonnet a Haiku implementují, Opus kontroluje. Prompt a přiřazení úloh jsou v `docs/agents/orchestrator.md`, agenti v `.claude/agents/`, skóre v `docs/agents/scorecard.md`.
+
+**Jednodušší varianta – jedna session:** v naklonovaném repu `sparesparrow/btc-pay-server`, větev `paygate-nextdns`, dej Claude Code tenhle prompt:
 
 ```
 Přečti docs/superpowers/specs/2026-12-10-btc-paygate-design.md a
