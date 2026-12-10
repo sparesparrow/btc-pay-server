@@ -1,190 +1,169 @@
-//! Watch-only on-chain receiving: addresses are derived from an account xpub,
-//! the server never holds a private key. Payments are detected through an Esplora API.
+#![allow(dead_code)] // consumed by the watcher (plan task 5)
+use anyhow::{Context, Result};
+use async_trait::async_trait;
 
-use anyhow::{anyhow, bail, Context, Result};
-use bitcoin::base58;
-use bitcoin::bip32::{ChildNumber, Xpub};
-use bitcoin::secp256k1::{Secp256k1, VerifyOnly};
-use bitcoin::{Address, CompressedPublicKey, Network};
-use serde::Deserialize;
-use std::str::FromStr;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub txid: String,
+    pub sats: u64,
+    pub confirmations: u32,
+}
 
-pub struct Onchain {
-    xpub: Xpub,
-    network: Network,
-    secp: Secp256k1<VerifyOnly>,
-    esplora_url: String,
-    min_confirmations: u32,
+#[async_trait]
+pub trait ChainSource: Send + Sync {
+    async fn incoming(&self, address: &str) -> Result<Vec<Incoming>>;
+}
+
+pub struct Esplora {
+    base: String,
     http: reqwest::Client,
 }
 
-pub fn parse_network(s: &str) -> Result<Network> {
-    Ok(match s {
-        "bitcoin" | "mainnet" => Network::Bitcoin,
-        "testnet" => Network::Testnet,
-        "testnet4" => Network::Testnet4,
-        "signet" => Network::Signet,
-        "regtest" => Network::Regtest,
-        other => bail!("unknown network {other}"),
-    })
+#[derive(serde::Deserialize)]
+struct Tx {
+    txid: String,
+    #[serde(default)]
+    vout: Vec<Vout>,
+    status: Status,
 }
-
-/// Accepts xpub/tpub as well as SLIP-132 zpub/vpub (BIP84) by rewriting the version bytes.
-pub fn parse_xpub(s: &str) -> Result<Xpub> {
-    let s = s.trim();
-    let mut data = base58::decode_check(s).map_err(|e| anyhow!("xpub is not valid base58check: {e}"))?;
-    if data.len() != 78 {
-        bail!("xpub has wrong length");
-    }
-    const XPUB: [u8; 4] = [0x04, 0x88, 0xb2, 0x1e];
-    const TPUB: [u8; 4] = [0x04, 0x35, 0x87, 0xcf];
-    let version: [u8; 4] = data[0..4].try_into().unwrap();
-    let mapped = match version {
-        XPUB | [0x04, 0xb2, 0x47, 0x46] /* zpub */ | [0x04, 0x9d, 0x7c, 0xb2] /* ypub */ => XPUB,
-        TPUB | [0x04, 0x5f, 0x1c, 0xf6] /* vpub */ | [0x04, 0x4a, 0x52, 0x62] /* upub */ => TPUB,
-        [0x04, 0x88, 0xad, 0xe4] | [0x04, 0xb2, 0x43, 0x0c] | [0x04, 0x35, 0x83, 0x94] | [0x04, 0x5f, 0x18, 0xbc] => {
-            bail!("that is a PRIVATE extended key - never put it on the server; export the public key (xpub/zpub)")
-        }
-        _ => bail!("unsupported extended key version"),
-    };
-    data[0..4].copy_from_slice(&mapped);
-    Xpub::from_str(&base58::encode_check(&data)).context("invalid xpub")
-}
-
-#[derive(Deserialize)]
-struct Stats {
-    funded_txo_sum: u64,
-}
-#[derive(Deserialize)]
-struct AddressInfo {
-    chain_stats: Stats,
-    mempool_stats: Stats,
-}
-
-#[derive(Deserialize)]
-struct Utxo {
+#[derive(serde::Deserialize)]
+struct Vout {
+    #[serde(default)]
+    scriptpubkey_address: Option<String>,
     value: u64,
-    status: UtxoStatus,
 }
-#[derive(Deserialize)]
-struct UtxoStatus {
+#[derive(serde::Deserialize)]
+struct Status {
     confirmed: bool,
-    block_height: Option<u64>,
+    #[serde(default)]
+    block_height: Option<u32>,
 }
 
-impl Onchain {
-    pub fn new(xpub: &str, network: &str, esplora_url: &str, min_confirmations: u32) -> Result<Self> {
-        Ok(Onchain {
-            xpub: parse_xpub(xpub)?,
-            network: parse_network(network)?,
-            secp: Secp256k1::verification_only(),
-            esplora_url: esplora_url.trim_end_matches('/').to_string(),
-            min_confirmations,
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?,
-        })
+impl Esplora {
+    pub fn new(base_url: &str) -> Esplora {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("http client");
+        Esplora { base: base_url.trim_end_matches('/').to_string(), http }
     }
 
-    /// BIP84 receive address m/<account>/0/<index> as native SegWit (bc1q...).
-    pub fn address(&self, index: u32) -> Result<Address> {
-        let child = self.xpub.derive_pub(
-            &self.secp,
-            &[ChildNumber::from_normal_idx(0)?, ChildNumber::from_normal_idx(index)?],
-        )?;
-        Ok(Address::p2wpkh(&CompressedPublicKey(child.public_key), self.network))
+    async fn get(&self, path: &str) -> Result<reqwest::Response> {
+        let url = format!("{}{}", self.base, path);
+        self.http.get(&url).send().await.with_context(|| format!("GET {url}"))?
+            .error_for_status().with_context(|| format!("GET {url}"))
     }
+}
 
-    /// Total ever received by the address that counts under `min_confirmations`.
-    pub async fn received_sats(&self, address: &str) -> Result<u64> {
-        if self.min_confirmations <= 1 {
-            let info: AddressInfo = self
-                .http
-                .get(format!("{}/address/{}", self.esplora_url, address))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let mut total = info.chain_stats.funded_txo_sum;
-            if self.min_confirmations == 0 {
-                total += info.mempool_stats.funded_txo_sum;
+#[async_trait]
+impl ChainSource for Esplora {
+    async fn incoming(&self, address: &str) -> Result<Vec<Incoming>> {
+        let txs: Vec<Tx> = self.get(&format!("/address/{address}/txs")).await?
+            .json().await.context("unexpected Esplora transaction list")?;
+        let mut tip: Option<u32> = None;
+        let mut out = Vec::new();
+        for tx in txs {
+            let sats: u64 = tx.vout.iter()
+                .filter(|v| v.scriptpubkey_address.as_deref() == Some(address))
+                .map(|v| v.value).sum();
+            if sats == 0 {
+                continue; // outgoing / unrelated
             }
-            return Ok(total);
+            let confirmations = match (tx.status.confirmed, tx.status.block_height) {
+                (true, Some(h)) => {
+                    if tip.is_none() {
+                        let t = self.get("/blocks/tip/height").await?.text().await?;
+                        tip = Some(t.trim().parse().context("unexpected tip height")?);
+                    }
+                    tip.unwrap().saturating_sub(h).saturating_add(1)
+                }
+                _ => 0,
+            };
+            out.push(Incoming { txid: tx.txid, sats, confirmations });
         }
-        // Deeper confirmation requirement: count only UTXOs buried deep enough.
-        let tip: u64 = self
-            .http
-            .get(format!("{}/blocks/tip/height", self.esplora_url))
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?
-            .trim()
-            .parse()?;
-        let utxos: Vec<Utxo> = self
-            .http
-            .get(format!("{}/address/{}/utxo", self.esplora_url, address))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(utxos
-            .iter()
-            .filter(|u| u.status.confirmed && u.status.block_height.map(|h| tip + 1 - h).unwrap_or(0) >= self.min_confirmations as u64)
-            .map(|u| u.value)
-            .sum())
+        Ok(out)
     }
+}
 
-    /// Everything already sitting on the address right now, mempool included.
-    /// Used as the baseline when an address is handed out.
-    pub async fn baseline_sats(&self, address: &str) -> Result<u64> {
-        let info: AddressInfo = self
-            .http
-            .get(format!("{}/address/{}", self.esplora_url, address))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(info.chain_stats.funded_txo_sum + info.mempool_stats.funded_txo_sum)
+/// `bitcoin:<addr>?amount=<BTC>&label=<label>`; amount is omitted when `None`.
+pub fn bip21(addr: &str, sats: Option<u64>, label: &str) -> String {
+    let mut q = Vec::new();
+    if let Some(s) = sats {
+        let amount = format!("{}.{:08}", s / 100_000_000, s % 100_000_000);
+        q.push(format!("amount={}", amount.trim_end_matches('0').trim_end_matches('.')));
     }
+    if !label.is_empty() {
+        q.push(format!("label={}", pct_encode(label)));
+    }
+    if q.is_empty() { format!("bitcoin:{addr}") } else { format!("bitcoin:{addr}?{}", q.join("&")) }
+}
 
-    pub fn bip21(&self, address: &str, sats: u64, label: &str) -> String {
-        let btc = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
-        let btc = btc.trim_end_matches('0').trim_end_matches('.');
-        let label: String = label
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("%{:02X}", c as u32 & 0xff) })
-            .collect();
-        format!("bitcoin:{address}?amount={btc}&label={label}")
-    }
+fn pct_encode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    // BIP84 test vector, mnemonic "abandon abandon ... about", account 0.
-    const ZPUB: &str = "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs";
+    const ADDR: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+    const FIXTURE: &str = include_str!("../tests/fixtures/esplora_txs.json");
 
-    #[test]
-    fn bip84_vector() {
-        let o = Onchain::new(ZPUB, "bitcoin", "http://x", 0).unwrap();
-        assert_eq!(o.address(0).unwrap().to_string(), "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu");
-        assert_eq!(o.address(1).unwrap().to_string(), "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g");
+    async fn server(txs: &str, tip: u32) -> MockServer {
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path(format!("/address/{ADDR}/txs")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(txs.to_string(), "application/json"))
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/blocks/tip/height"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(tip.to_string()))
+            .mount(&s).await;
+        s
+    }
+    async fn incoming(s: &MockServer) -> Vec<Incoming> {
+        Esplora::new(&s.uri()).incoming(ADDR).await.unwrap()
     }
 
     #[test]
-    fn rejects_private_keys() {
-        let xprv = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
-        assert!(parse_xpub(xprv).unwrap_err().to_string().contains("PRIVATE"));
+    fn bip21_formats_amount() {
+        assert_eq!(bip21(ADDR, Some(2100), "Test"), format!("bitcoin:{ADDR}?amount=0.000021&label=Test"));
+        assert_eq!(bip21(ADDR, Some(100_000_000), "x"), format!("bitcoin:{ADDR}?amount=1&label=x"));
+        assert_eq!(bip21(ADDR, None, "Moje okno"), format!("bitcoin:{ADDR}?label=Moje%20okno"));
     }
-
-    #[test]
-    fn bip21_amount() {
-        let o = Onchain::new(ZPUB, "bitcoin", "http://x", 0).unwrap();
-        assert_eq!(o.bip21("bc1x", 2_100, "15 min"), "bitcoin:bc1x?amount=0.000021&label=15%20min");
-        assert_eq!(o.bip21("bc1x", 100_000_000, "a"), "bitcoin:bc1x?amount=1&label=a");
+    #[tokio::test]
+    async fn incoming_sums_only_outputs_to_address() {
+        let s = server(FIXTURE, 100).await;
+        let tx = incoming(&s).await.into_iter().find(|i| i.txid == "aa01").unwrap();
+        assert_eq!(tx.sats, 1000);
+    }
+    #[tokio::test]
+    async fn outgoing_tx_with_zero_sum_is_ignored() {
+        let s = server(FIXTURE, 100).await;
+        let all = incoming(&s).await;
+        assert!(all.iter().all(|i| i.txid != "cc03_outgoing"));
+        assert_eq!(all.len(), 2);
+    }
+    #[tokio::test]
+    async fn unconfirmed_has_zero_confirmations() {
+        let s = server(FIXTURE, 100).await;
+        let tx = incoming(&s).await.into_iter().find(|i| i.txid == "bb02").unwrap();
+        assert_eq!((tx.sats, tx.confirmations), (500, 0));
+    }
+    #[tokio::test]
+    async fn confirmations_from_tip() {
+        let s = server(FIXTURE, 100).await;
+        let tx = incoming(&s).await.into_iter().find(|i| i.txid == "aa01").unwrap();
+        assert_eq!(tx.confirmations, 3);
+    }
+    #[tokio::test]
+    async fn http_error_or_garbage_is_an_error_not_a_panic() {
+        let s = MockServer::start().await; // every request -> 404
+        assert!(Esplora::new(&s.uri()).incoming(ADDR).await.is_err());
+        let s = server("not json", 100).await;
+        assert!(Esplora::new(&s.uri()).incoming(ADDR).await.is_err());
     }
 }
