@@ -43,7 +43,10 @@ fn links_html(c: &Client) -> String {
     if items.is_empty() {
         String::new()
     } else {
-        format!("<section class=\"card\"><ul>{}</ul></section>", items.join("\n"))
+        format!(
+            "<section class=\"card\"><ul>{}</ul></section>",
+            items.join("\n")
+        )
     }
 }
 
@@ -72,8 +75,14 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
     };
     // Inline CSS: 404.html is served at arbitrary depths and the site may live
     // under a repo subpath (GitHub Pages), so no absolute asset URLs.
-    write(&out.join("index.html"), &INDEX_HTML.replace("{{STYLE}}", STYLE_CSS))?;
-    write(&out.join("404.html"), &NOT_FOUND_HTML.replace("{{STYLE}}", STYLE_CSS))?;
+    write(
+        &out.join("index.html"),
+        &INDEX_HTML.replace("{{STYLE}}", STYLE_CSS),
+    )?;
+    write(
+        &out.join("404.html"),
+        &NOT_FOUND_HTML.replace("{{STYLE}}", STYLE_CSS),
+    )?;
     write(&out.join("style.css"), STYLE_CSS)?;
     write(&out.join("status.js"), STATUS_JS)?;
     write(&out.join(".nojekyll"), "")?;
@@ -166,7 +175,14 @@ min_sats = 700
         generate(&cfg(), out.path()).unwrap();
         for f in ["index.html", "404.html"] {
             let h = read(&out.path().join(f));
-            for needle in ["slugaaaaaaaa1", "slugbbbbbbbb2", ADDR, ADDR2, "Alfa", "Bravo"] {
+            for needle in [
+                "slugaaaaaaaa1",
+                "slugbbbbbbbb2",
+                ADDR,
+                ADDR2,
+                "Alfa",
+                "Bravo",
+            ] {
                 assert!(!h.contains(needle), "{f} leaks {needle}");
             }
         }

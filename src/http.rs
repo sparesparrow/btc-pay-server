@@ -248,7 +248,11 @@ min_sats = 500
         let e = env();
         let ledger = e.ledger.clone();
         let app = test::init_service(app(e.ledger, e.cfg)).await;
-        let get = || test::TestRequest::get().uri(&format!("/api/status/{SLUG}")).to_request();
+        let get = || {
+            test::TestRequest::get()
+                .uri(&format!("/api/status/{SLUG}"))
+                .to_request()
+        };
         let v: serde_json::Value = test::call_and_read_body_json(&app, get()).await;
         assert_eq!(v["open"], false);
         assert!(v["open_until"].is_null());
@@ -260,7 +264,8 @@ min_sats = 500
         ledger.record_payment(SLUG, &inc, 60, Utc::now()).unwrap();
         let v: serde_json::Value = test::call_and_read_body_json(&app, get()).await;
         assert_eq!(v["open"], true);
-        let until = chrono::DateTime::parse_from_rfc3339(v["open_until"].as_str().unwrap()).unwrap();
+        let until =
+            chrono::DateTime::parse_from_rfc3339(v["open_until"].as_str().unwrap()).unwrap();
         assert!(until > Utc::now() + Duration::minutes(55));
     }
 
@@ -268,8 +273,13 @@ min_sats = 500
     async fn status_unknown_slug_404() {
         let e = env();
         let app = test::init_service(app(e.ledger, e.cfg)).await;
-        let req = test::TestRequest::get().uri("/api/status/nope").to_request();
-        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::NOT_FOUND);
+        let req = test::TestRequest::get()
+            .uri("/api/status/nope")
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[actix_web::test]
@@ -318,7 +328,10 @@ min_sats = 500
             .uri("/../secret")
             .insert_header(("host", "gate.lan"))
             .to_request();
-        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[actix_web::test]
@@ -330,7 +343,9 @@ min_sats = 500
         other.domains = vec!["secret-other.example".into()];
         cfg.clients.push(other);
         let app = test::init_service(app(e.ledger, Arc::new(cfg))).await;
-        let req = test::TestRequest::get().uri(&format!("/api/client/{SLUG}")).to_request();
+        let req = test::TestRequest::get()
+            .uri(&format!("/api/client/{SLUG}"))
+            .to_request();
         let res = test::call_service(&app, req).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = test::read_body(res).await;
@@ -340,7 +355,12 @@ min_sats = 500
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["domains"], serde_json::json!(["a.example"]));
         assert_eq!(v["page_url"], format!("http://192.168.1.10/{SLUG}/"));
-        let req = test::TestRequest::get().uri("/api/client/nope").to_request();
-        assert_eq!(test::call_service(&app, req).await.status(), StatusCode::NOT_FOUND);
+        let req = test::TestRequest::get()
+            .uri("/api/client/nope")
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }

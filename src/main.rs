@@ -1,21 +1,21 @@
 // Consumed by later tasks; drop the allow once sitegen, watcher and http use it.
+mod ca;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
 mod credit;
+mod http;
 #[allow(dead_code)]
 mod ledger;
 #[allow(dead_code)]
 mod nextdns;
 #[allow(dead_code)]
 mod onchain;
+mod sitegen;
+mod tasker;
+mod tls;
 #[allow(dead_code)]
 mod watcher;
-mod sitegen;
-mod http;
-mod ca;
-mod tls;
-mod tasker;
 
 use std::path::PathBuf;
 
@@ -48,9 +48,12 @@ fn parse_args(args: &[String]) -> Option<(String, PathBuf)> {
 }
 
 async fn check_nextdns(cfg: &Config) -> i32 {
-    let Ok(key) = std::env::var("NEXTDNS_API_KEY") else {
-        eprintln!("error: NEXTDNS_API_KEY is not set");
-        return 1;
+    let key = match Config::nextdns_api_key(&|k| std::env::var(k).ok()) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
     };
     let nd = nextdns::NextDns::new(
         key,
@@ -101,9 +104,12 @@ async fn check_nextdns(cfg: &Config) -> i32 {
 
 async fn serve(cfg: Config) -> i32 {
     use std::sync::Arc;
-    let Ok(key) = std::env::var("NEXTDNS_API_KEY") else {
-        eprintln!("error: NEXTDNS_API_KEY is not set");
-        return 1;
+    let key = match Config::nextdns_api_key(&|k| std::env::var(k).ok()) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
     };
     let cfg = Arc::new(cfg);
     let ledger = match ledger::Ledger::open(&cfg.db_path) {
@@ -132,7 +138,8 @@ async fn serve(cfg: Config) -> i32 {
         .map(|c| c.slug.clone())
         .collect();
     nd.ensure_closed_on_start(&cfg, &open).await;
-    let chain: Arc<dyn onchain::ChainSource> = Arc::new(onchain::Esplora::new(&cfg.chain.esplora_url));
+    let chain: Arc<dyn onchain::ChainSource> =
+        Arc::new(onchain::Esplora::new(&cfg.chain.esplora_url));
     let watcher = watcher::Watcher::new(cfg.clone(), chain, ledger.clone(), nd);
     tokio::spawn(watcher.run());
 
@@ -199,7 +206,10 @@ fn main() {
     let Some((cmd, path)) = parse_args(&args) else {
         usage()
     };
-    if !matches!(cmd.as_str(), "gen" | "serve" | "check-nextdns" | "ca init" | "ca export" | "tasker") {
+    if !matches!(
+        cmd.as_str(),
+        "gen" | "serve" | "check-nextdns" | "ca init" | "ca export" | "tasker"
+    ) {
         usage();
     }
     let cfg = match Config::load(&path) {
@@ -217,8 +227,14 @@ fn main() {
         let domains: Vec<String> = cfg.clients.iter().flat_map(|c| c.domains.clone()).collect();
         match ca::init(&cfg.ca_dir, &domains) {
             Ok(()) => {
-                println!("CA written to {} (ca.key stays on this machine)", cfg.ca_dir.display());
-                println!("install {} on your devices", ca::export(&cfg.ca_dir).display());
+                println!(
+                    "CA written to {} (ca.key stays on this machine)",
+                    cfg.ca_dir.display()
+                );
+                println!(
+                    "install {} on your devices",
+                    ca::export(&cfg.ca_dir).display()
+                );
                 if let Ok(fp) = ca::fingerprint(&cfg.ca_dir) {
                     println!("SHA-256 fingerprint: {fp}");
                 }
@@ -264,7 +280,11 @@ fn main() {
             .collect();
         print!(
             "{}",
-            tasker::project_xml(&http::status_url(&cfg, &slug), &http::page_url(&cfg, &slug), &apps)
+            tasker::project_xml(
+                &http::status_url(&cfg, &slug),
+                &http::page_url(&cfg, &slug),
+                &apps
+            )
         );
         std::process::exit(0);
     }

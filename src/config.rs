@@ -169,12 +169,23 @@ impl Config {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
         let raw: toml::Value = toml::from_str(&text).context("invalid config")?;
+        if raw.get("nextdns").and_then(|n| n.get("api_key")).is_some() {
+            bail!("the NextDNS API key must not be in the config file; set NEXTDNS_API_KEY in the environment");
+        }
         if scan_private(&raw) {
             bail!("config contains something that looks like PRIVATE key material (WIF, xprv or seed words); the server must only hold receiving addresses");
         }
         let mut cfg: Config = raw.try_into().context("invalid config")?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// NextDNS API key, only ever from the environment (trimmed, must be non-empty).
+    pub fn nextdns_api_key(env: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+        match env("NEXTDNS_API_KEY").map(|k| k.trim().to_string()) {
+            Some(k) if !k.is_empty() => Ok(k),
+            _ => Err(anyhow!("NEXTDNS_API_KEY is not set in the environment")),
+        }
     }
 
     fn validate(&mut self) -> Result<()> {
@@ -281,6 +292,22 @@ min_sats = 500
 
     fn one(slug: &str, addr: &str, domain: &str) -> String {
         base("bitcoin") + &client(slug, addr, domain)
+    }
+
+    #[test]
+    fn rejects_api_key_in_toml() {
+        let t = base("bitcoin").replace("[nextdns]", "[nextdns]\napi_key = \"x\"");
+        assert!(err(&t).contains("NEXTDNS_API_KEY"));
+    }
+
+    #[test]
+    fn api_key_comes_only_from_env_trimmed() {
+        let none = |_: &str| None;
+        assert!(Config::nextdns_api_key(&none).is_err());
+        let env = |k: &str| (k == "NEXTDNS_API_KEY").then(|| " k123 \n".to_string());
+        assert_eq!(Config::nextdns_api_key(&env).unwrap(), "k123");
+        let blank = |k: &str| (k == "NEXTDNS_API_KEY").then(|| "  ".to_string());
+        assert!(Config::nextdns_api_key(&blank).is_err());
     }
 
     #[test]
