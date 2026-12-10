@@ -4,7 +4,7 @@
 
 **Goal:** Stránka s pevnou BTC adresou klienta, která se přes DNS rewrite v NextDNS zobrazí místo domény ze seznamu, a Rust démon, který po platbě na adresu rewrite na časové okno odstraní a po vypršení vrátí.
 
-**Architecture:** Binárka `paygate` se třemi příkazy: `gen` vygeneruje statické stránky do `site/` z `paygate.toml`, `serve` běží doma (systemd, LAN, Tailscale): každých `poll_seconds` stáhne příchozí transakce adres přes Esplora, připíše minuty do SQLite, srovná stav oken s NextDNS (rewrite domén klienta na `gate_ip`) a na portu 80 vrací podle `Host` stránku klienta, jinak `site/` + `GET /api/status/{slug}`, `check-nextdns` ověří API klíč a jeho rozsah. GitHub Pages a Vercel hostují stejný adresář `site/`.
+**Architecture:** Binárka `paygate` se třemi příkazy: `gen` vygeneruje statické stránky do `site/` z `paygate.toml`, `serve` běží doma (systemd, LAN, Tailscale): každých `poll_seconds` stáhne příchozí transakce adres přes Esplora, připíše minuty do SQLite, srovná stav oken s NextDNS (rewrite domén klienta na každou z `gate_ips`) a na portu 80 vrací podle `Host` stránku klienta, jinak `site/` + `GET /api/status/{slug}`, `check-nextdns` ověří API klíč a jeho rozsah. GitHub Pages a Vercel hostují stejný adresář `site/`.
 
 **Tech Stack:** Rust 2021, actix-web 4, actix-files, actix-cors, bitcoin 0.32, reqwest 0.12 (rustls), rusqlite 0.32 (bundled), tokio, toml, chrono, qrcode (svg); testy: wiremock, tempfile.
 
@@ -30,7 +30,7 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 - Server nikdy nedrží privátní klíč ani seed – jen adresy. Žádný xpub ani Trezor. Konfigurace s čímkoli, co vypadá jako WIF/xprv/seed (12+ slov), se odmítne chybou obsahující `PRIVATE`.
 - `NEXTDNS_API_KEY` jen z prostředí (nikdy v `paygate.toml`, v `site/` ani v gitu); `site/` nesmí obsahovat řetězec klíče (test).
 - NextDNS: base `https://api.nextdns.io`, hlavička `X-Api-Key`; denylist/allowlist `PATCH /profiles/{p}/{list}/{domain}` s `{"active":bool}`, `POST /profiles/{p}/{list}` s `{"id":domain}`; neexistující položka → `404`.
-- Profil `e5837e` je výchozí `nextdns.profile`. Rewrites: `POST /profiles/{p}/rewrites {"name":d,"content":gate_ip}` → `data.id`; `DELETE /profiles/{p}/rewrites/{id}`; `GET /profiles/{p}/rewrites`.
+- Profil `e5837e` je výchozí `nextdns.profile`. Rewrites: `POST /profiles/{p}/rewrites {"name":d,"content":ip}` → `data.id` (jeden rewrite na dvojici doména × IP z `gate_ips`); `DELETE /profiles/{p}/rewrites/{id}`; `GET /profiles/{p}/rewrites`.
 - Výchozí režim klienta `rewrite_to_gate`: zavřeno = rewrite existuje, otevřeno = rewrite neexistuje. Doména smí patřit jen jednomu klientovi.
 - Adresa klienta je řetězec v konfiguraci, validovaný přes `bitcoin::Address::from_str(..).require_network(network)`; výchozí Esplora `https://mempool.space/api`; výchozí `min_confirmations = 1` (0 jen vědomě: nepotvrzenou platbu jde přebít přes RBF), `poll_seconds = 30`.
 - Minuty: `sats * 60 / price_sats_per_hour` (celočíselně dolů); platba `< min_sats` se zapíše, ale okno neotevře.
@@ -67,14 +67,14 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
   `NextDnsConfig { profile: String, dry_run: bool }`;
   `Client { slug: String, label: String, address: String, domains: Vec<String>, mode: Mode, price_sats_per_hour: u64, min_sats: u64, links: Vec<Link>, webhook: Option<String> }`;
   `enum Mode { RewriteToGate, DenylistPause }` (serde snake_case, výchozí `rewrite_to_gate`);
-  `NextDnsConfig` navíc `gate_ip: IpAddr` (LAN nebo Tailscale IP brány);
+  `NextDnsConfig` navíc `gate_ips: Vec<IpAddr>` (aspoň 1, bez duplicit; typicky LAN IP + Tailscale IP brány; první je *primární* – používá se v `gate_base`/`page_url` pro cíl přesměrování doplňku a Taskeru). Starý klíč `gate_ip = "x"` se dál načte jako `gate_ips = ["x"]` (zpětná kompatibilita); zadat oba je chyba. Test `loads_single_gate_ip_as_list`, `rejects_empty_or_duplicate_gate_ips`;
   `Config::client_for_host(&self, host: &str) -> Option<&Client>`;
   `Link { title: String, url: String }`.
 - CLI: `paygate gen | serve | check-nextdns [--config paygate.toml]` (bez clap, ručně z `std::env::args`).
 
 - [ ] **Step 1: Testy** `loads_example_config` (načte `paygate.example.toml`, 1 klient, `profile == "e5837e"`), `rejects_duplicate_slug_address_or_domain`, `rejects_zero_price`, `slug_must_be_url_safe_min_12_chars`, `rejects_wrong_network_address` (testnet adresa při `network = "bitcoin"`), `rejects_private_material` (WIF `L…`/`K…`, `xprv…`, 12 slov), `normalizes_domains`, `client_for_host_matches_domain`.
 - [ ] **Step 2:** `cargo test config` → FAIL.
-- [ ] **Step 3:** Implementuj `Config::load` + validaci; `paygate.example.toml` s jedním klientem `label = "Test"`, `address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"` (veřejná testovací adresa z BIP84 vektoru – v produkci nahradit), `domains = ["paygate-test.example"]`, `price_sats_per_hour = 1000`, `min_sats = 500`; `gate_ip = "192.168.1.10"`.
+- [ ] **Step 3:** Implementuj `Config::load` + validaci; `paygate.example.toml` s jedním klientem `label = "Test"`, `address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"` (veřejná testovací adresa z BIP84 vektoru – v produkci nahradit), `domains = ["paygate-test.example"]`, `price_sats_per_hour = 1000`, `min_sats = 500`; `gate_ips = ["192.168.1.10"]`.
 - [ ] **Step 4:** `cargo test config` → PASS.
 - [ ] **Step 5:** Commit `refactor: replace prototype with paygate config and CLI skeleton`.
 
@@ -115,12 +115,13 @@ do větve paygate-nextdns. Hesla nikdy nezadávej, o klíče si řekni.
 
 **Interfaces:**
 - Produces: `NextDns::new(api_key: String, profile: String, base_url: String, dry_run: bool) -> NextDns`;
-  `NextDns::apply(&self, client: &Client, open: bool, gate_ip: IpAddr) -> Result<()>` – `RewriteToGate`: zavření = pro každou doménu bez existujícího rewritu (`GET /rewrites`, porovnej `name`) `POST /rewrites {"name": d, "content": gate_ip}`; otevření = `DELETE /rewrites/{id}` pro rewrity s `name` v doménách klienta a `content == gate_ip` (cizí rewrity nikdy nemazat); `DenylistPause`: `PATCH /profiles/{p}/denylist/{d}` s `{"active": !open}`; operace je idempotentní; projde všechny domény, chyby sebere a vrátí jednu souhrnnou s názvy domén; `dry_run` jen loguje;
+  `NextDns::apply(&self, client: &Client, open: bool, gate_ips: &[IpAddr]) -> Result<()>` – `RewriteToGate`: zavření = pro každou dvojici (doména klienta, IP z `gate_ips`), která ještě nemá rewrite (`GET /rewrites`, porovnej `name` + `content`), `POST /rewrites {"name": d, "content": ip}`; otevření = `DELETE /rewrites/{id}` pro rewrity s `name` v doménách klienta a `content ∈ gate_ips` (cizí rewrity nikdy nemazat; rewrite stejné domény s IP mimo `gate_ips` zůstane); `DenylistPause`: `PATCH /profiles/{p}/denylist/{d}` s `{"active": !open}`; operace je idempotentní; projde všechny domény, chyby sebere a vrátí jednu souhrnnou s názvy domén; `dry_run` jen loguje;
   `NextDns::ensure_closed_on_start(&self, cfg: &Config, open_slugs: &[String])` – při startu dorovná rewrity podle DB;
   `NextDns::profiles(&self) -> Result<Vec<(String /*id*/, String /*name*/, String /*role*/)>>` (`GET /profiles`).
 - `paygate check-nextdns` vypíše profily a role; skončí kódem 2 a varováním, když klíč vidí víc než `nextdns.profile` nebo role není `owner|editor`.
 
-- [ ] **Step 1: Testy (wiremock)** `close_creates_rewrite_to_gate_ip`, `close_is_idempotent_when_rewrite_exists`, `open_deletes_only_own_rewrites` (rewrite stejné domény s jinou IP zůstane), `denylist_pause_open_sends_active_false`, `error_lists_failed_domains` (jedna doména 500, druhá 204 → druhá i tak zavolána, chyba obsahuje název první), `sends_api_key_header`, `dry_run_sends_nothing`.
+- [ ] **Step 1: Testy (wiremock)** `close_creates_rewrite_to_gate_ip`, `close_is_idempotent_when_rewrite_exists`, `open_deletes_only_own_rewrites` (rewrite stejné domény s jinou IP zůstane), `denylist_pause_open_sends_active_false`, `error_lists_failed_domains` (jedna doména 500, druhá 204 → druhá i tak zavolána, chyba obsahuje název první), `sends_api_key_header`, `dry_run_sends_nothing`, `close_creates_one_rewrite_per_domain_and_gate_ip`, `open_deletes_all_gate_ip_rewrites_of_client`, `close_adds_only_missing_gate_ip` (existuje rewrite pro první IP, druhý se doplní).
+  **Předpoklad k ověření (Task 9):** NextDNS musí povolit víc rewritů se stejným `name` a různým `content` (víc A záznamů). Ověř ručně `POST` dvou rewritů testovací domény a `GET`; když API druhý odmítne nebo přepíše první, zastav se a vrať se ke `gate_ips` s jednou položkou (a nahlas to).
 - [ ] **Step 2:** FAIL. **Step 3:** Implementuj. **Step 4:** PASS. **Step 5:** Commit `feat: nextdns client and check-nextdns command`.
 
 ### Task 5: Hlídač (watcher) a srovnání stavu
@@ -208,7 +209,7 @@ Před každým krokem, který potřebuje tajemství nebo přístup, **zastav se 
 
 - [ ] **NextDNS přístup:** nejdřív zkus MCP server [dmeiser/nextdns-mcp](https://github.com/dmeiser/nextdns-mcp) (`claude mcp add nextdns -e NEXTDNS_API_KEY=… -e NEXTDNS_DEFAULT_PROFILE=e5837e -- docker run -i --rm -e NEXTDNS_API_KEY -e NEXTDNS_DEFAULT_PROFILE nextdns-mcp:latest`, image postav z repa). Použij ho pro ruční ověření (výpis denylistu před/po). Pokud nejde nainstalovat nebo nefunguje, použij přímo REST API (`curl` s `X-Api-Key`, viz Global Constraints). Démon volá REST API vždy sám, MCP je jen tvůj nástroj na kontrolu.
 - [ ] Požádej uživatele o API klíč (podle runbooku ve specu, ideálně z editorského účtu). Spusť `paygate check-nextdns` → musí vidět `e5837e`.
-- [ ] Požádej uživatele o **novou, nepoužitou příjmovou adresu** z jeho běžné peněženky (žádný Trezor, žádný xpub) a o doménu pro test (doporuč `neverssl.com` – je jen http, takže náhradní stránka jde vidět). Vlož do `/etc/paygate.toml`, slug náhodný (`openssl rand -hex 8`), `gate_ip` = LAN IP stroje s bránou.
+- [ ] Požádej uživatele o **novou, nepoužitou příjmovou adresu** z jeho běžné peněženky (žádný Trezor, žádný xpub) a o doménu pro test (doporuč `neverssl.com` – je jen http, takže náhradní stránka jde vidět). Vlož do `/etc/paygate.toml`, slug náhodný (`openssl rand -hex 8`), `gate_ips` = LAN IP stroje s bránou; pokud mají zařízení fungovat i mimo domov, přidej druhou, Tailscale IP (`tailscale ip -4`, 100.x). Klient dostane obě A odpovědi a prohlížeč zkusí druhou, když první nejde; mimo domov proto první spojení čeká na timeout LAN adresy.
 - [ ] Ověř, že na zařízení na profilu `e5837e` `http://neverssl.com` po startu brány ukazuje stránku s adresou (rewrite vytvořený), a nasaď `paygate serve` jako systemd službu na domácím stroji, `tailscale serve --bg 8080`.
 - [ ] Varianta A: `paygate ca init`, pošli uživateli `ca.crt` (Join soubor nebo odkaz z brány v LAN) + otisk SHA-256 a návod: Android *Nastavení → Zabezpečení → Šifrování a pověření → Instalovat certifikát → Certifikát CA*. Před instalací ať porovná otisk.
 - [ ] Varianta B: zabal `extension/` (Chrome: „Načíst rozbalené“ na počítači; Firefox Android: přes `web-ext sign` nebo dočasně v Nightly). Popiš instalaci uživateli.
