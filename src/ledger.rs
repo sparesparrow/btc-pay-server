@@ -41,11 +41,15 @@ impl Ledger {
              CREATE TABLE IF NOT EXISTS windows(
                 slug TEXT PRIMARY KEY, open_until INTEGER, applied INTEGER NOT NULL DEFAULT 0);",
         )?;
-        Ok(Ledger { conn: Mutex::new(conn) })
+        Ok(Ledger {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| anyhow!("ledger lock poisoned"))
+        self.conn
+            .lock()
+            .map_err(|_| anyhow!("ledger lock poisoned"))
     }
 
     /// Credits a payment once per (slug, txid). Returns the new window end,
@@ -67,7 +71,11 @@ impl Ledger {
             return Ok(None);
         }
         let current: Option<i64> = tx
-            .query_row("SELECT open_until FROM windows WHERE slug = ?1", [slug], |r| r.get(0))
+            .query_row(
+                "SELECT open_until FROM windows WHERE slug = ?1",
+                [slug],
+                |r| r.get(0),
+            )
             .optional()?
             .flatten();
         let base = ts(current)?.map_or(now, |u| u.max(now));
@@ -84,13 +92,24 @@ impl Ledger {
 
     pub fn windows(&self) -> Result<Vec<WindowRow>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT slug, open_until, applied FROM windows ORDER BY slug")?;
+        let mut stmt =
+            conn.prepare("SELECT slug, open_until, applied FROM windows ORDER BY slug")?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?)))?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
             .map(|(slug, until, applied)| {
-                Ok(WindowRow { slug, open_until: ts(until)?, applied: applied != 0 })
+                Ok(WindowRow {
+                    slug,
+                    open_until: ts(until)?,
+                    applied: applied != 0,
+                })
             })
             .collect()
     }
@@ -117,11 +136,18 @@ impl Ledger {
     pub fn status(&self, slug: &str, now: DateTime<Utc>) -> Result<Status> {
         let until: Option<i64> = self
             .conn()?
-            .query_row("SELECT open_until FROM windows WHERE slug = ?1", [slug], |r| r.get(0))
+            .query_row(
+                "SELECT open_until FROM windows WHERE slug = ?1",
+                [slug],
+                |r| r.get(0),
+            )
             .optional()?
             .flatten();
         let open_until = ts(until)?;
-        Ok(Status { open: open_until.is_some_and(|u| u > now), open_until })
+        Ok(Status {
+            open: open_until.is_some_and(|u| u > now),
+            open_until,
+        })
     }
 }
 
@@ -132,7 +158,11 @@ mod tests {
     use chrono::{Duration, TimeZone, Utc};
 
     fn inc(txid: &str, confirmations: u32) -> Incoming {
-        Incoming { txid: txid.into(), sats: 1000, confirmations }
+        Incoming {
+            txid: txid.into(),
+            sats: 1000,
+            confirmations,
+        }
     }
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap()
@@ -183,7 +213,8 @@ mod tests {
         l.set_applied("c", true).unwrap();
         let at_end = t0() + Duration::minutes(60);
         // extended just before closing
-        l.record_payment("c", &inc("b", 0), 60, t0() + Duration::minutes(59)).unwrap();
+        l.record_payment("c", &inc("b", 0), 60, t0() + Duration::minutes(59))
+            .unwrap();
         assert!(!l.close_if_expired("c", at_end).unwrap());
         assert!(l.status("c", at_end).unwrap().open);
         let end = t0() + Duration::minutes(120);

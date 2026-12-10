@@ -111,7 +111,11 @@ impl ChainSource for Esplora {
                 }
                 _ => 0,
             };
-            out.push(Incoming { txid: tx.txid, sats, confirmations });
+            out.push(Incoming {
+                txid: tx.txid,
+                sats,
+                confirmations,
+            });
         }
         Ok(out)
     }
@@ -121,7 +125,13 @@ impl ChainSource for Esplora {
 pub fn bip21(addr: &str, sats: Option<u64>, label: &str) -> String {
     let label: String = label
         .bytes()
-        .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
         .collect();
     match sats {
         Some(s) => {
@@ -164,8 +174,14 @@ mod tests {
 
     #[test]
     fn bip21_formats_amount() {
-        assert_eq!(bip21("bc1x", Some(2_100), "15 min"), "bitcoin:bc1x?amount=0.000021&label=15%20min");
-        assert_eq!(bip21("bc1x", Some(100_000_000), "a"), "bitcoin:bc1x?amount=1&label=a");
+        assert_eq!(
+            bip21("bc1x", Some(2_100), "15 min"),
+            "bitcoin:bc1x?amount=0.000021&label=15%20min"
+        );
+        assert_eq!(
+            bip21("bc1x", Some(100_000_000), "a"),
+            "bitcoin:bc1x?amount=1&label=a"
+        );
         assert_eq!(bip21("bc1x", None, "a"), "bitcoin:bc1x?label=a");
     }
 
@@ -203,7 +219,10 @@ mod tests {
             .await;
         assert!(Esplora::new(&s.uri()).incoming(ADDR).await.is_err());
         let s = MockServer::start().await;
-        Mock::given(method("GET")).respond_with(ResponseTemplate::new(500)).mount(&s).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&s)
+            .await;
         assert!(Esplora::new(&s.uri()).incoming(ADDR).await.is_err());
     }
 }

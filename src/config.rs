@@ -120,9 +120,11 @@ const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz
 fn looks_private(s: &str) -> bool {
     let s = s.trim();
     let b58 = |t: &str| t.chars().all(|c| BASE58.contains(c));
-    if ["xprv", "yprv", "zprv", "tprv", "uprv", "vprv", "Yprv", "Zprv"]
-        .iter()
-        .any(|p| s.starts_with(p))
+    if [
+        "xprv", "yprv", "zprv", "tprv", "uprv", "vprv", "Yprv", "Zprv",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
         && s.len() >= 100
         && b58(s)
     {
@@ -130,11 +132,17 @@ fn looks_private(s: &str) -> bool {
     }
     // WIF: 51 chars starting with 5 / 9 (uncompressed), 52 with K / L / c (compressed).
     let c = s.chars().next().unwrap_or(' ');
-    if b58(s) && ((s.len() == 51 && matches!(c, '5' | '9')) || (s.len() == 52 && matches!(c, 'K' | 'L' | 'c'))) {
+    if b58(s)
+        && ((s.len() == 51 && matches!(c, '5' | '9'))
+            || (s.len() == 52 && matches!(c, 'K' | 'L' | 'c')))
+    {
         return true;
     }
     let words: Vec<&str> = s.split_whitespace().collect();
-    words.len() >= 12 && words.iter().all(|w| w.len() >= 3 && w.chars().all(|c| c.is_ascii_lowercase()))
+    words.len() >= 12
+        && words
+            .iter()
+            .all(|w| w.len() >= 3 && w.chars().all(|c| c.is_ascii_lowercase()))
 }
 
 fn scan_private(v: &toml::Value) -> bool {
@@ -166,7 +174,9 @@ impl Config {
         let mut domains = HashSet::new();
         for c in &mut self.clients {
             let ok_slug = c.slug.len() >= 12
-                && c.slug.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+                && c.slug
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
             if !ok_slug {
                 bail!("slug must be url-safe ([A-Za-z0-9_-]) and at least 12 characters (client {:?})", c.label);
             }
@@ -176,7 +186,13 @@ impl Config {
             Address::from_str(&c.address)
                 .map_err(|e| anyhow!("invalid address for client {}: {e}", c.slug))?
                 .require_network(network)
-                .map_err(|e| anyhow!("address of client {} does not match network {}: {e}", c.slug, self.chain.network))?;
+                .map_err(|e| {
+                    anyhow!(
+                        "address of client {} does not match network {}: {e}",
+                        c.slug,
+                        self.chain.network
+                    )
+                })?;
             if c.domains.is_empty() {
                 bail!("client {} needs at least one domain", c.slug);
             }
@@ -237,9 +253,7 @@ min_sats = 500
     }
 
     fn base(network: &str) -> String {
-        format!(
-            "[chain]\nnetwork = \"{network}\"\n[nextdns]\ngate_ip = \"192.168.1.10\"\n"
-        )
+        format!("[chain]\nnetwork = \"{network}\"\n[nextdns]\ngate_ip = \"192.168.1.10\"\n")
     }
 
     fn load_str(text: &str) -> Result<Config> {
@@ -325,13 +339,16 @@ min_sats = 500
         let xprv = format!("xprv{}", "A".repeat(107));
         let seed = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
         for bad in [wif_k, wif_l, wif_5, xprv, seed.to_string()] {
-            let t = one("abcdefghijkl", ADDR, "a.example")
-                .replace("Test abcdefghijkl", &bad);
+            let t = one("abcdefghijkl", ADDR, "a.example").replace("Test abcdefghijkl", &bad);
             let e = err(&t);
             assert!(e.contains("PRIVATE"), "{bad}: {e}");
             assert!(!e.contains(&bad), "error must not echo the secret");
         }
-        let t = format!("{}\nnote = \"{}\"\n", one("abcdefghijkl", ADDR, "a.example"), "xprv".to_string() + &"B".repeat(100));
+        let t = format!(
+            "{}\nnote = \"{}\"\n",
+            one("abcdefghijkl", ADDR, "a.example"),
+            "xprv".to_string() + &"B".repeat(100)
+        );
         assert!(err(&t).contains("PRIVATE"));
     }
 
