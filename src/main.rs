@@ -1,6 +1,8 @@
 // Consumed by later tasks; drop the allow once sitegen, watcher and http use it.
 #[allow(dead_code)]
 mod config;
+#[allow(dead_code)]
+mod onchain;
 
 use std::path::PathBuf;
 

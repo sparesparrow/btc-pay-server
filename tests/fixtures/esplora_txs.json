@@ -1,0 +1,26 @@
+[
+  {
+    "txid": "aaaa000000000000000000000000000000000000000000000000000000000001",
+    "vout": [
+      {"scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "value": 600},
+      {"scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "value": 400},
+      {"scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g", "value": 5000}
+    ],
+    "status": {"confirmed": true, "block_height": 98}
+  },
+  {
+    "txid": "aaaa000000000000000000000000000000000000000000000000000000000002",
+    "vout": [
+      {"scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "value": 2100}
+    ],
+    "status": {"confirmed": false}
+  },
+  {
+    "txid": "aaaa000000000000000000000000000000000000000000000000000000000003",
+    "vout": [
+      {"scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g", "value": 7000},
+      {"scriptpubkey_op_return": "ignored", "value": 0}
+    ],
+    "status": {"confirmed": true, "block_height": 90}
+  }
+]
