@@ -344,14 +344,26 @@ fn has_seed_words(text: &str) -> bool {
     use std::collections::HashSet;
     use std::sync::OnceLock;
     static LISTS: OnceLock<[HashSet<&'static str>; 2]> = OnceLock::new();
+    // Every word is also listed by its first four letters: BIP39 words are unique by them,
+    // and a seed shortened to four letters is as good as the full one.
+    static PREFIXES: OnceLock<[HashSet<String>; 2]> = OnceLock::new();
     let lists = LISTS.get_or_init(|| {
         [BIP39_ENGLISH, BIP39_CZECH].map(|list| list.lines().map(str::trim).collect())
+    });
+    let prefixes = PREFIXES.get_or_init(|| {
+        [BIP39_ENGLISH, BIP39_CZECH].map(|list| {
+            list.lines()
+                .map(|word| word.trim().chars().take(4).collect::<String>())
+                .collect()
+        })
     });
     let mut runs = [0usize; 2];
     for token in text.split(|c: char| !c.is_alphabetic()).filter(|t| !t.is_empty()) {
         let word = fold(token);
-        for (run, list) in runs.iter_mut().zip(lists) {
-            *run = if list.contains(word.as_str()) { *run + 1 } else { 0 };
+        let four = word.chars().count() == 4;
+        for ((run, list), short) in runs.iter_mut().zip(lists).zip(prefixes) {
+            let hit = list.contains(word.as_str()) || (four && short.contains(word.as_str()));
+            *run = if hit { *run + 1 } else { 0 };
         }
         if runs.iter().any(|&run| run >= 12) {
             return true;
@@ -614,6 +626,28 @@ mod tests {
         // A blank line ends the comment block.
         let split = format!("# {}\n\n# {}\n{}", w[..6].join(" "), w[6..].join(" "), base());
         load_str(&split).unwrap();
+    }
+
+    #[test]
+    fn rejects_seed_truncated_to_four_letters() {
+        let short = "lega winn than year wave saus wort usef lega winn than yell";
+        let uppercase = short.to_uppercase();
+        let forms = [
+            format!("# {short}\n{}", base()),
+            format!("# seed: \"{short}\".\n{}", base()),
+            format!("# {uppercase}\n{}", base()),
+            base().replace("label = \"Test\"", &format!("label = \"{short}\"")),
+            // Mixed full and truncated words.
+            format!("# legal winn thank year wave saus worth usef legal winn thank yell\n{}", base()),
+        ];
+        for text in forms {
+            let error = error_of(&text);
+            assert!(error.contains("PRIVATE"), "{error}\n{text}");
+            assert!(!error.contains("lega winn"), "{error}");
+        }
+        // Eleven in a row, or a longer non-word breaking the run, passes.
+        load_str(&format!("# {}\n{}", short.rsplit_once(' ').unwrap().0, base())).unwrap();
+        load_str(&format!("# {}\n{}", short.replacen("saus", "sausages", 1), base())).unwrap();
     }
 
     #[test]
