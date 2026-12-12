@@ -2,6 +2,7 @@
 //! The API key goes only into the request header, never into errors or logs.
 
 use crate::config::{normalize_domain, Client, Config, Mode};
+use crate::ledger::Ledger;
 use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
 use reqwest::header::HeaderValue;
@@ -10,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const BASE_URL: &str = "https://api.nextdns.io";
@@ -22,6 +24,8 @@ pub struct NextDns {
     base_url: String,
     dry_run: bool,
     http: reqwest::Client,
+    /// Remembers which rewrites are ours; without it only `content == gate_ip` says so.
+    ledger: Option<Arc<Ledger>>,
 }
 
 impl NextDns {
@@ -32,7 +36,15 @@ impl NextDns {
             base_url: base_url.trim_end_matches('/').to_string(),
             dry_run,
             http: http_client(HTTP_TIMEOUT),
+            ledger: None,
         }
+    }
+
+    /// Records every rewrite created, so that a changed `gate_ip` or a removed domain
+    /// does not leave rewrites behind that nothing would recognise as ours.
+    pub fn with_ledger(mut self, ledger: Arc<Ledger>) -> NextDns {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Replaces the request timeout (tests use a short one).
@@ -53,7 +65,7 @@ impl NextDns {
             return Ok(());
         }
         let failures = match client.mode {
-            Mode::RewriteToGate => self.apply_rewrites(&client.domains, open, gate_ip).await,
+            Mode::RewriteToGate => self.apply_rewrites(&client.slug, &client.domains, open, gate_ip).await,
             Mode::DenylistPause => self.apply_denylist(&client.domains, open).await,
         };
         if !failures.is_empty() {
@@ -63,12 +75,20 @@ impl NextDns {
     }
 
     /// Closed = a rewrite to the gate exists. Returns one line per failure.
-    async fn apply_rewrites(&self, domains: &[String], open: bool, gate_ip: IpAddr) -> Vec<String> {
+    async fn apply_rewrites(
+        &self,
+        slug: &str,
+        domains: &[String],
+        open: bool,
+        gate_ip: IpAddr,
+    ) -> Vec<String> {
         let path = format!("/profiles/{}/rewrites", self.profile);
         let rewrites: Vec<Rewrite> = match self.list(&path).await {
             Ok(rewrites) => rewrites,
             Err(e) => return vec![format!("{}: cannot list rewrites: {e:#}", domains.join(", "))],
         };
+        let tracked = self.tracked(slug);
+        let is_tracked = |domain: &str, id: &str| tracked.iter().any(|(d, i)| d == domain && i == id);
         // Plain loops: a lazy iterator held across `.await` makes the future unspawnable.
         let mut failures = Vec::new();
         for domain in domains {
@@ -79,14 +99,16 @@ impl NextDns {
             if open {
                 let mut foreign = None;
                 for rewrite in same_name {
-                    // Rewrites pointing elsewhere are not ours and stay.
-                    if !rewrite.points_to(gate_ip) {
+                    // Ours: created here (whatever it points to now), or, for rewrites
+                    // from before the ledger kept track, pointing to the gate.
+                    if !is_tracked(domain, &rewrite.id) && !rewrite.points_to(gate_ip) {
                         foreign.get_or_insert(rewrite);
                         continue;
                     }
                     let target = format!("{path}/{}", rewrite.id);
-                    if let Err(e) = self.call(Method::DELETE, &target, None).await {
-                        failures.push(format!("{domain}: {e:#}"));
+                    match self.call(Method::DELETE, &target, None).await {
+                        Ok(_) => self.forget(&rewrite.id),
+                        Err(e) => failures.push(format!("{domain}: {e:#}")),
                     }
                 }
                 if let Some(rewrite) = foreign {
@@ -97,12 +119,105 @@ impl NextDns {
                 }
             } else if same_name.is_empty() {
                 let body = json!({"name": domain, "content": gate_ip.to_string()});
-                if let Err(e) = self.call(Method::POST, &path, Some(body)).await {
-                    failures.push(format!("{domain}: {e:#}"));
+                match self.call(Method::POST, &path, Some(body)).await {
+                    Ok(created) => {
+                        let id = created
+                            .as_ref()
+                            .and_then(|body| body.pointer("/data/id")?.as_str());
+                        match id {
+                            Some(id) => self.remember(slug, domain, id, gate_ip),
+                            None => warn!("{domain}: NextDNS did not return the id of the rewrite"),
+                        }
+                    }
+                    Err(e) => failures.push(format!("{domain}: {e:#}")),
                 }
-            } else if !same_name.iter().any(|r| r.points_to(gate_ip)) {
+            } else if let Some(good) = same_name.iter().find(|r| r.points_to(gate_ip)) {
+                // Created before the ledger existed: adopt it.
+                if !is_tracked(domain, &good.id) {
+                    self.remember(slug, domain, &good.id, gate_ip);
+                }
+            } else {
                 warn!("{domain} has a rewrite to another target, the gate page is not shown");
             }
+        }
+        failures
+    }
+
+    /// `(domain, id)` of the rewrites the ledger holds for `slug`.
+    fn tracked(&self, slug: &str) -> Vec<(String, String)> {
+        let Some(ledger) = &self.ledger else {
+            return Vec::new();
+        };
+        match ledger.rewrites() {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| row.slug == slug)
+                .map(|row| (row.domain, row.id))
+                .collect(),
+            Err(e) => {
+                warn!("cannot read the rewrite ledger: {e:#}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn remember(&self, slug: &str, domain: &str, id: &str, gate_ip: IpAddr) {
+        if let Some(ledger) = &self.ledger {
+            if let Err(e) = ledger.record_rewrite(slug, domain, id, &gate_ip.to_string()) {
+                warn!("cannot record the rewrite of {domain}: {e:#}");
+            }
+        }
+    }
+
+    fn forget(&self, id: &str) {
+        if let Some(ledger) = &self.ledger {
+            if let Err(e) = ledger.forget_rewrite(id) {
+                warn!("cannot forget rewrite {id}: {e:#}");
+            }
+        }
+    }
+
+    /// Deletes the rewrites this daemon made that the config no longer wants: a domain
+    /// or client that is gone, a client that left rewrite mode, or another `gate_ip`.
+    async fn remove_stale_rewrites(&self, cfg: &Config) -> Vec<String> {
+        let Some(ledger) = &self.ledger else {
+            return Vec::new();
+        };
+        let rows = match ledger.rewrites() {
+            Ok(rows) => rows,
+            Err(e) => return vec![format!("rewrite ledger: {e:#}")],
+        };
+        let gate_ip = cfg.nextdns.gate_ip;
+        let stale: Vec<_> = rows
+            .into_iter()
+            .filter(|row| {
+                let wanted = cfg.clients.iter().any(|c| {
+                    c.slug == row.slug
+                        && c.mode == Mode::RewriteToGate
+                        && c.domains.contains(&row.domain)
+                }) && row.content.parse() == Ok(gate_ip);
+                !wanted
+            })
+            .collect();
+        if stale.is_empty() {
+            return Vec::new();
+        }
+        let path = format!("/profiles/{}/rewrites", self.profile);
+        let listed: Vec<Rewrite> = match self.list(&path).await {
+            Ok(listed) => listed,
+            Err(e) => return vec![format!("cannot list rewrites: {e:#}")],
+        };
+        let mut failures = Vec::new();
+        for row in stale {
+            if listed.iter().any(|r| r.id == row.id) {
+                let target = format!("{path}/{}", row.id);
+                if let Err(e) = self.call(Method::DELETE, &target, None).await {
+                    failures.push(format!("{}: {e:#}", row.domain));
+                    continue;
+                }
+                info!("{}: removed a rewrite that the config no longer wants", row.domain);
+            }
+            self.forget(&row.id);
         }
         failures
     }
@@ -133,6 +248,9 @@ impl NextDns {
     /// Closes every client without an open window, whatever NextDNS has now.
     pub async fn ensure_closed_on_start(&self, cfg: &Config, open_slugs: &[String]) -> Result<()> {
         let mut failures = Vec::new();
+        if !self.dry_run {
+            failures.extend(self.remove_stale_rewrites(cfg).await);
+        }
         for client in &cfg.clients {
             if open_slugs.contains(&client.slug) {
                 continue;
@@ -360,7 +478,7 @@ pub fn scope_warnings(profiles: &[(String, String, String)], wanted: &str) -> Ve
 mod tests {
     use super::*;
     use crate::config::{ChainConfig, NextDnsConfig};
-    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::matchers::{body_json, header, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const KEY: &str = "test-key";
@@ -492,6 +610,106 @@ mod tests {
             .await;
         let client = rewriting(&["a.example"]);
         dns(&server).apply(&client, true, gate()).await.unwrap();
+    }
+
+    fn ledger_in(dir: &tempfile::TempDir) -> Arc<Ledger> {
+        Arc::new(Ledger::open(&dir.path().join("paygate.db")).unwrap())
+    }
+
+    /// Rewrites held by a stateful fake of the NextDNS API.
+    struct Rewrites(std::sync::Mutex<Vec<Value>>);
+
+    impl wiremock::Respond for Rewrites {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let mut list = self.0.lock().unwrap();
+            match request.method.as_str() {
+                "GET" => ResponseTemplate::new(200).set_body_json(json!({"data": *list})),
+                "POST" => {
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    let id = format!("id{}", list.len() + 1);
+                    list.push(rewrite(&id, body["name"].as_str().unwrap(), body["content"].as_str().unwrap()));
+                    ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id}}))
+                }
+                "DELETE" => {
+                    let id = request.url.path().rsplit('/').next().unwrap().to_string();
+                    list.retain(|r| r["id"] != id.as_str());
+                    ResponseTemplate::new(204)
+                }
+                other => panic!("unexpected {other}"),
+            }
+        }
+    }
+
+    async fn mount_stateful(server: &MockServer, initial: Vec<Value>) {
+        Mock::given(path_regex("^/profiles/abc123/rewrites"))
+            .respond_with(Rewrites(std::sync::Mutex::new(initial)))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn gate_ip_change_moves_own_rewrites() {
+        let server = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger = ledger_in(&dir);
+        mount_stateful(&server, vec![]).await;
+        let old = dns(&server).with_ledger(ledger.clone());
+        let cfg_old = config(vec![rewriting(&["a.example"])]);
+        old.ensure_closed_on_start(&cfg_old, &[]).await.unwrap();
+        assert_eq!(ledger.rewrites().unwrap().len(), 1);
+
+        // The gate moves: a new process finds the old rewrite by id, not by its content.
+        let mut cfg_new = config(vec![rewriting(&["a.example"])]);
+        cfg_new.nextdns.gate_ip = "192.168.1.99".parse().unwrap();
+        dns(&server).with_ledger(ledger.clone()).ensure_closed_on_start(&cfg_new, &[]).await.unwrap();
+        let rows = ledger.rewrites().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].content, "192.168.1.99");
+        let requests = server.received_requests().await.unwrap();
+        let writes: Vec<String> = requests
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect();
+        assert_eq!(writes, [format!("POST {REWRITES}"), format!("DELETE {REWRITES}/id1"), format!("POST {REWRITES}")]);
+        // Opening later removes the new one although it points to a changed address.
+        let mut open_cfg = cfg_new.clone();
+        open_cfg.nextdns.gate_ip = "192.168.1.5".parse().unwrap();
+        dns(&server)
+            .with_ledger(ledger.clone())
+            .apply(&open_cfg.clients[0], true, open_cfg.nextdns.gate_ip)
+            .await
+            .unwrap();
+        assert!(ledger.rewrites().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn removed_domain_rewrite_is_deleted_on_start() {
+        let server = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger = ledger_in(&dir);
+        ledger.record_rewrite("slug-aaaaaaaa", "gone.example", "r-gone", "192.168.1.10").unwrap();
+        ledger.record_rewrite("slug-zzzzzzzz", "x.example", "r-client", "192.168.1.10").unwrap();
+        mount_stateful(
+            &server,
+            vec![
+                rewrite("r-gone", "gone.example", "192.168.1.10"),
+                rewrite("r-client", "x.example", "192.168.1.10"),
+                rewrite("r-foreign", "other.example", "192.168.1.10"),
+            ],
+        )
+        .await;
+        let cfg = config(vec![rewriting(&["a.example"])]);
+        dns(&server).with_ledger(ledger.clone()).ensure_closed_on_start(&cfg, &[]).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let mut deleted: Vec<String> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .map(|r| r.url.path().to_string())
+            .collect();
+        deleted.sort();
+        assert_eq!(deleted, [format!("{REWRITES}/r-client"), format!("{REWRITES}/r-gone")]);
+        assert!(ledger.rewrites().unwrap().iter().all(|r| r.domain == "a.example"));
     }
 
     #[tokio::test]

@@ -317,12 +317,15 @@ mod tests {
 
         fn start_with(&self, tune: impl FnOnce(NextDns) -> NextDns) -> (Watcher, Arc<Ledger>) {
             let ledger = Arc::new(Ledger::open(&self.dir.path().join("paygate.db")).unwrap());
-            let nextdns = tune(NextDns::new(
-                "test-key".into(),
-                "abc123".into(),
-                self.server.uri(),
-                self.cfg.nextdns.dry_run,
-            ));
+            let nextdns = tune(
+                NextDns::new(
+                    "test-key".into(),
+                    "abc123".into(),
+                    self.server.uri(),
+                    self.cfg.nextdns.dry_run,
+                )
+                .with_ledger(ledger.clone()),
+            );
             let watcher = Watcher::new(
                 Arc::new(self.cfg.clone()),
                 self.chain.clone(),

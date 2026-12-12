@@ -191,7 +191,7 @@ fn serve(config: config::Config) -> Result<ExitCode> {
         cfg.nextdns.profile.clone(),
         nextdns::BASE_URL.into(),
         cfg.nextdns.dry_run,
-    ));
+    ).with_ledger(ledger.clone()));
     let chain = Arc::new(onchain::Esplora::new(&cfg.chain.esplora_url));
     let watcher = watcher::Watcher::new(cfg.clone(), chain, ledger.clone(), dns);
 

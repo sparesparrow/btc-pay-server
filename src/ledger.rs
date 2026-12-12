@@ -28,6 +28,13 @@ CREATE TABLE IF NOT EXISTS windows (
     open_until INTEGER,
     applied INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS rewrites (
+    slug TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    PRIMARY KEY (slug, domain, id)
+);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +43,15 @@ pub struct WindowRow {
     pub open_until: Option<DateTime<Utc>>,
     /// NextDNS is known to match the open window.
     pub applied: bool,
+}
+
+/// A NextDNS rewrite this daemon created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteRow {
+    pub slug: String,
+    pub domain: String,
+    pub id: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +179,37 @@ impl Ledger {
         Ok(())
     }
 
+    /// Remembers a rewrite this daemon created (or adopted).
+    pub fn record_rewrite(&self, slug: &str, domain: &str, id: &str, content: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO rewrites (slug, domain, id, content) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (slug, domain, id) DO UPDATE SET content = excluded.content",
+            params![slug, domain, id, content],
+        )?;
+        Ok(())
+    }
+
+    pub fn rewrites(&self) -> Result<Vec<RewriteRow>> {
+        let conn = self.conn();
+        let mut query = conn
+            .prepare("SELECT slug, domain, id, content FROM rewrites ORDER BY slug, domain, id")?;
+        let rows = query.query_map([], |row| {
+            Ok(RewriteRow {
+                slug: row.get(0)?,
+                domain: row.get(1)?,
+                id: row.get(2)?,
+                content: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn forget_rewrite(&self, id: &str) -> Result<()> {
+        self.conn()
+            .execute("DELETE FROM rewrites WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     /// Forgets what is known about NextDNS: every window is applied again.
     pub fn reset_applied(&self) -> Result<()> {
         self.conn().execute("UPDATE windows SET applied = 0", [])?;
@@ -231,6 +278,19 @@ mod tests {
     fn open_until(ledger: &Ledger, slug: &str) -> Option<DateTime<Utc>> {
         let windows = ledger.windows().unwrap();
         windows.into_iter().find(|w| w.slug == slug).and_then(|w| w.open_until)
+    }
+
+    #[test]
+    fn rewrites_are_recorded_and_forgotten() {
+        let (_dir, ledger) = ledger();
+        ledger.record_rewrite(SLUG, "a.example", "r1", "10.0.0.1").unwrap();
+        ledger.record_rewrite(SLUG, "a.example", "r1", "10.0.0.2").unwrap();
+        ledger.record_rewrite(SLUG, "b.example", "r2", "10.0.0.2").unwrap();
+        let rows = ledger.rewrites().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].content, "10.0.0.2");
+        ledger.forget_rewrite("r1").unwrap();
+        assert_eq!(ledger.rewrites().unwrap().len(), 1);
     }
 
     #[test]
