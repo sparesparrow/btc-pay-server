@@ -266,6 +266,36 @@ mod tests {
         assert!(verify(dir.path(), &key, "www.youtube.com").is_err());
     }
 
+    /// A leaf that someone with a stolen `int.key` signs, bypassing the resolver.
+    fn forged(dir: &Path, san: SanType) -> CertificateDer<'static> {
+        let pem = std::fs::read_to_string(dir.join(ca::INT_KEY_FILE)).unwrap();
+        let key = KeyPair::from_pem(&pem).unwrap();
+        let issuer = ca::intermediate_params().self_signed(&key).unwrap();
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![san];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        CertificateDer::from(params.signed_by(&leaf_key, &issuer, &key).unwrap().der().to_vec())
+    }
+
+    #[test]
+    fn stolen_intermediate_key_cannot_vouch_for_other_names() {
+        let (dir, _resolver) = setup();
+        let int = CertificateDer::from(ca::read_int_cert_der(dir.path()).unwrap());
+        let dns = |n: &str| SanType::DnsName(n.to_string().try_into().unwrap());
+        let check = |san: SanType, name: &str| {
+            let leaf = forged(dir.path(), san);
+            verify_chain(dir.path(), &leaf, std::slice::from_ref(&int), name)
+        };
+        for name in ["google.com", "notyoutube.com"] {
+            assert!(check(dns(name), name).is_err(), "{name}");
+        }
+        let ip = SanType::IpAddress("10.0.0.1".parse().unwrap());
+        assert!(check(ip, "10.0.0.1").is_err(), "IP address");
+        check(dns("www.youtube.com"), "www.youtube.com").expect("a client domain still verifies");
+    }
+
     #[test]
     fn resolver_refuses_unlisted_sni() {
         let (_dir, resolver) = setup();
