@@ -23,14 +23,16 @@ by platila, takže by se ukázala stránka brány. To ale platí jen tehdy, kdy�
 ## Generování
 
 ```
-paygate tasker --slug <slug> --apps com.google.android.youtube,com.google.android.apps.youtube.music \
-  --config /etc/paygate.toml --out ~/Paygate.prj.xml
+sudo paygate tasker --slug <slug> --apps com.google.android.youtube,com.google.android.apps.youtube.music \
+  --config /etc/paygate/paygate.toml --out ~/Paygate.prj.xml
+sudo chown "$USER" ~/Paygate.prj.xml
 ```
 
-- `--config` je skutečná konfigurace. `--out` ukazuje mimo repozitář.
+- `--config` je skutečná konfigurace (`/etc/paygate/paygate.toml` je `chmod 600`, root, proto `sudo`). `--out` ukazuje mimo repozitář.
+- Adresa stránky: `public_page_url`, jinak jako adresa brány níže.
 - Výchozí výstup `deploy/tasker/Paygate.prj.xml` je v repu jen vzor z `paygate.example.toml`
   (testovací slug a adresa). Reálný export do repa necommituj; bez `--out` příkaz s jinou konfigurací než `paygate.example.toml` selže.
-- Adresa brány: `public_status_url` (koncové `/` se odřízne), jinak `http://<gate_ip>`.
+- Adresa brány (stav): `public_status_url` (koncové `/` se odřízne), jinak `http://<gate_ip>`.
   IPv6 adresa se uvede v hranatých závorkách.
 - Názvy balíčků: `adb shell pm list packages | grep -i youtube`, nebo výběr v Taskeru v kontextu Application.
 
