@@ -8,6 +8,7 @@ mod ledger;
 mod nextdns;
 mod onchain;
 mod sitegen;
+mod tasker;
 mod tls;
 mod watcher;
 
@@ -18,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: paygate <gen|serve|check-nextdns> [--config paygate.toml]\n       paygate ca <init|export|fingerprint> [--dir DIR] [--config paygate.toml] [--force]";
+const USAGE: &str = "usage: paygate <gen|serve|check-nextdns> [--config paygate.toml]\n       paygate ca <init|export|fingerprint> [--dir DIR] [--config paygate.toml] [--force]\n       paygate tasker --slug SLUG --apps PKG[,PKG...] [--config paygate.toml] [--out FILE]";
 
 fn main() -> ExitCode {
     env_logger::init();
@@ -35,6 +36,9 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<ExitCode> {
     if args.first().is_some_and(|a| a == "ca") {
         return ca_command(&args[1..]);
+    }
+    if args.first().is_some_and(|a| a == "tasker") {
+        return tasker_command(&args[1..]);
     }
     let (command, config_path) = match args {
         [command] => (command.as_str(), "paygate.toml"),
@@ -105,6 +109,38 @@ fn ca_command(args: &[String]) -> Result<ExitCode> {
         }
         _ => println!("{}", ca::fingerprint(&dir)?),
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `paygate tasker --slug SLUG --apps a,b [--config paygate.toml] [--out FILE]`: the Tasker
+/// project of variant C. The default output is deploy/tasker/Paygate.prj.xml.
+fn tasker_command(args: &[String]) -> Result<ExitCode> {
+    let (mut slug, mut apps, mut config_path) = (None, None, "paygate.toml");
+    let mut out = std::path::PathBuf::from("deploy/tasker/Paygate.prj.xml");
+    let mut rest = args;
+    while let Some((flag, tail)) = rest.split_first() {
+        let Some((value, tail)) = tail.split_first() else {
+            bail!(USAGE);
+        };
+        rest = tail;
+        match flag.as_str() {
+            "--slug" => slug = Some(value.as_str()),
+            "--apps" => apps = Some(value.as_str()),
+            "--config" => config_path = value.as_str(),
+            "--out" => out = std::path::PathBuf::from(value),
+            _ => bail!(USAGE),
+        }
+    }
+    let slug = slug.context("tasker needs --slug")?;
+    let apps = apps.context("tasker needs --apps (comma-separated package names)")?;
+    let config = config::Config::load(Path::new(config_path))?;
+    let apps: Vec<String> = apps.split(',').map(str::to_string).collect();
+    let xml = tasker::project_for_client(&config, slug, &apps)?;
+    if let Some(dir) = out.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    std::fs::write(&out, xml).with_context(|| format!("cannot write {}", out.display()))?;
+    println!("tasker project written to {}", out.display());
     Ok(ExitCode::SUCCESS)
 }
 
