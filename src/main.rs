@@ -87,10 +87,20 @@ fn ca_command(args: &[String]) -> Result<ExitCode> {
     if !matches!(action, "init" | "export" | "fingerprint") || (force && action != "init") {
         bail!(USAGE);
     }
-    let config = config::Config::load(Path::new(config_path))?;
-    let dir = dir.unwrap_or_else(|| config.tls_dir.clone());
+    // export and fingerprint only read ca.crt: with --dir they need no configuration.
+    let config = if action == "init" || dir.is_none() {
+        Some(config::Config::load(Path::new(config_path))?)
+    } else {
+        None
+    };
+    let dir = match (&dir, &config) {
+        (Some(dir), _) => dir.clone(),
+        (None, Some(config)) => config.tls_dir.clone(),
+        (None, None) => unreachable!("a missing --dir loads the config"),
+    };
     match action {
         "init" => {
+            let config = config.as_ref().expect("init loads the config");
             let domains: Vec<String> =
                 config.clients.iter().flat_map(|c| c.domains.clone()).collect();
             if force {
@@ -277,5 +287,23 @@ mod tests {
         // A blocking listener would hang here; a non-blocking one reports WouldBlock.
         let err = listener.accept().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn ca_export_and_fingerprint_with_dir_do_not_load_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        ca::init(dir.path(), &["youtube.com".to_string()]).unwrap();
+        let (d, missing) = (dir.path().to_str().unwrap(), "/nonexistent/paygate.toml");
+        for action in ["export", "fingerprint"] {
+            let args = strings(&[action, "--dir", d, "--config", missing]);
+            ca_command(&args).unwrap_or_else(|e| panic!("{action}: {e:#}"));
+        }
+        // init needs the client domains, and so does a missing --dir.
+        assert!(ca_command(&strings(&["init", "--dir", d, "--config", missing])).is_err());
+        assert!(ca_command(&strings(&["fingerprint", "--config", missing])).is_err());
     }
 }
