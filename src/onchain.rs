@@ -80,6 +80,16 @@ impl Esplora {
             if sats == 0 {
                 continue;
             }
+            // The owner of the address spending from it is moving money, not paying.
+            if tx.vin.iter().any(|input| {
+                input
+                    .prevout
+                    .as_ref()
+                    .and_then(|p| p.scriptpubkey_address.as_deref())
+                    == Some(address)
+            }) {
+                continue;
+            }
             let confirmations = match (tx.status.confirmed, tx.status.block_height) {
                 (false, _) => 0,
                 (true, None) => bail!("Esplora: confirmed transaction without block height"),
@@ -135,6 +145,15 @@ struct Vin {
     vout: u32,
     #[serde(default)]
     is_coinbase: bool,
+    /// Null for coinbase inputs.
+    #[serde(default)]
+    prevout: Option<Prevout>,
+}
+
+#[derive(Deserialize)]
+struct Prevout {
+    #[serde(default)]
+    scriptpubkey_address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +268,14 @@ mod tests {
         // The outgoing transaction pays nothing to the address.
         assert_eq!(list.len(), 3);
         assert!(list.iter().all(|i| i.txid != "c".repeat(64)));
+    }
+
+    #[tokio::test]
+    async fn self_change_is_not_a_payment() {
+        // Spends from the watched address and returns change to it.
+        let list = fixture_incoming().await;
+        assert!(list.iter().all(|i| i.txid != "e".repeat(64)));
+        assert_eq!(list.len(), 3);
     }
 
     #[tokio::test]
