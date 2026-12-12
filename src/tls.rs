@@ -23,6 +23,8 @@ const RENEW_BEFORE_DAYS: i64 = 2;
 /// Names covered by a domain are unbounded (`a.youtube.com`, `b.youtube.com`, ...); never
 /// let a client make the cache grow without limit.
 const CACHE_LIMIT: usize = 256;
+/// Warn at start-up when the CA has less than this left.
+const CA_WARN_DAYS: i64 = 30;
 
 /// The ring provider, which keeps aws-lc (a C build) out of the tree. ring has no
 /// post-quantum groups, hence the deprecation that is accepted here.
@@ -39,6 +41,8 @@ pub struct Resolver {
     key: KeyPair,
     /// `int.crt`, sent after the leaf.
     int_der: CertificateDer<'static>,
+    /// The end of the chain: the earlier `notAfter` of `ca.crt` and `int.crt`.
+    chain_end: OffsetDateTime,
     cache: Mutex<HashMap<String, (Arc<CertifiedKey>, OffsetDateTime)>>,
 }
 
@@ -50,6 +54,10 @@ impl std::fmt::Debug for Resolver {
 
 impl Resolver {
     pub fn new(ca_dir: &Path, domains: Vec<String>) -> Result<Resolver> {
+        Self::new_at(ca_dir, domains, OffsetDateTime::now_utc())
+    }
+
+    fn new_at(ca_dir: &Path, domains: Vec<String>, now: OffsetDateTime) -> Result<Resolver> {
         let key_path = ca_dir.join(ca::INT_KEY_FILE);
         let pem = std::fs::read_to_string(&key_path)
             .with_context(|| format!("cannot read {}", key_path.display()))?;
@@ -75,6 +83,21 @@ impl Resolver {
             "int.crt was not issued by ca.crt (run paygate ca init --force)"
         );
 
+        let end = |c: &X509Certificate| {
+            OffsetDateTime::from_unix_timestamp(c.validity().not_after.timestamp())
+                .map_err(|e| anyhow!("bad notAfter: {e}"))
+        };
+        let chain_end = end(&root)?.min(end(&cert)?);
+        ensure!(
+            chain_end > now,
+            "the local CA has expired ({chain_end}); run paygate ca init --force and install ca.crt again"
+        );
+        if chain_end - now < Duration::days(CA_WARN_DAYS) {
+            warn!(
+                "the local CA expires on {chain_end}; run paygate ca init --force and install ca.crt again before that"
+            );
+        }
+
         let permitted = permitted_dns(&cert);
         let domains: Vec<String> = domains.iter().map(|d| normalize_domain(d)).collect();
         for domain in &domains {
@@ -92,6 +115,7 @@ impl Resolver {
             issuer,
             key,
             int_der: CertificateDer::from(der),
+            chain_end,
             cache: Mutex::new(HashMap::new()),
         })
     }
@@ -103,6 +127,10 @@ impl Resolver {
 
     fn certified_key_at(&self, sni: &str, now: OffsetDateTime) -> Option<Arc<CertifiedKey>> {
         let name = normalize_domain(sni);
+        if now >= self.chain_end {
+            warn!("the local CA has expired: no certificate for {name}");
+            return None;
+        }
         if name.is_empty() || !self.domains.iter().any(|d| covers(d, &name)) {
             return None;
         }
@@ -134,7 +162,7 @@ impl Resolver {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.not_before = now - Duration::hours(1);
-        params.not_after = now + Duration::days(LEAF_VALID_DAYS);
+        params.not_after = (now + Duration::days(LEAF_VALID_DAYS)).min(self.chain_end);
         let expires = params.not_after;
 
         let leaf_key = KeyPair::generate()?;
@@ -317,6 +345,27 @@ mod tests {
         let days = (cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp()) / 86400;
         assert!((30..=31).contains(&days), "{days}");
         assert!(!cert.basic_constraints().unwrap().is_some_and(|bc| bc.value.ca));
+    }
+
+    #[test]
+    fn expired_ca_switches_https_off_and_leaf_never_outlives_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        ca::init(dir.path(), &domains()).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let err = Resolver::new_at(dir.path(), domains(), now + ::time::Duration::days(800))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expired"), "{err}");
+        // Ten days before the end it still works (with a warning), but only until then.
+        let late = now + ::time::Duration::days(720);
+        let resolver = Resolver::new_at(dir.path(), domains(), late).unwrap();
+        let key = resolver.certified_key_at("youtube.com", late).unwrap();
+        let (_, leaf) = X509Certificate::from_der(&key.cert[0]).unwrap();
+        let (_, int) = X509Certificate::from_der(&key.cert[1]).unwrap();
+        assert!(leaf.validity().not_after.timestamp() <= int.validity().not_after.timestamp());
+        assert!(leaf.validity().not_after.timestamp() < (late + ::time::Duration::days(30)).unix_timestamp());
+        // After the end of the chain no certificate is issued at all.
+        assert!(resolver.certified_key_at("youtube.com", now + ::time::Duration::days(800)).is_none());
     }
 
     #[test]
