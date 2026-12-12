@@ -42,6 +42,11 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
             .as_deref()
             .map(|url| format!("{}/api/status/{}", url.trim_end_matches('/'), client.slug))
             .unwrap_or_default();
+        let status_origin = cfg
+            .public_status_url
+            .as_deref()
+            .and_then(origin_of)
+            .map_or_else(|| "'none'".to_string(), |origin| escape(&origin));
         let links: String = client
             .links
             .iter()
@@ -68,6 +73,7 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
                 ("MIN_SATS", client.min_sats.to_string()),
                 ("PRICE", client.price_sats_per_hour.to_string()),
                 ("STATUS_URL", escape(&status_url)),
+                ("STATUS_ORIGIN", status_origin),
                 ("QR", inline_svg.to_string()),
                 ("ADDRESS", escape(&client.address)),
                 ("URI", escape(&uri)),
@@ -96,6 +102,16 @@ fn remove_stale_client_dirs(cfg: &Config, out: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `scheme://host[:port]` of an http(s) URL.
+fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let valid = matches!(scheme, "http" | "https")
+        && !authority.is_empty()
+        && !authority.contains(['@', ' ', ';', '\'', '"']);
+    valid.then(|| format!("{scheme}://{authority}"))
 }
 
 /// One pass over the template, so that a value containing `{{X}}` is never expanded.
@@ -283,6 +299,25 @@ mod tests {
         // Without a public status url the status block has nothing to read.
         let (_dir, out) = built(&two());
         assert!(read(&out, "slug-aaaaaaaa/index.html").contains("data-url=\"\""));
+    }
+
+    #[test]
+    fn client_page_has_csp_limited_to_status_origin() {
+        let csp = |origin: &str| {
+            format!(
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+                 style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; \
+                 connect-src {origin}; base-uri 'none'; form-action 'none'\">"
+            )
+        };
+        let mut cfg = two();
+        cfg.public_status_url = Some("https://gate.example:8443/some/path/".into());
+        let (_dir, out) = built(&cfg);
+        assert!(read(&out, "slug-aaaaaaaa/index.html").contains(&csp("https://gate.example:8443")));
+        let (_dir, out) = built(&two());
+        let page = read(&out, "slug-aaaaaaaa/index.html");
+        assert!(page.contains(&csp("'none'")), "{page}");
+        assert!(!page.contains("{{"), "unreplaced placeholder");
     }
 
     #[test]
