@@ -134,12 +134,14 @@ impl Resolver {
         if name.is_empty() || !self.domains.iter().any(|d| covers(d, &name)) {
             return None;
         }
-        let mut cache = self.cache.lock().ok()?;
-        if let Some((key, expires)) = cache.get(&name) {
+        // A poisoned lock only means another handshake panicked; the map is still sound.
+        let lock = || self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, expires)) = lock().get(&name) {
             if *expires - now > Duration::days(RENEW_BEFORE_DAYS) {
                 return Some(key.clone());
             }
         }
+        // Issued outside the lock: key generation must not stall other handshakes.
         let (key, expires) = match self.issue(&name, now) {
             Ok(issued) => issued,
             Err(e) => {
@@ -147,8 +149,12 @@ impl Resolver {
                 return None;
             }
         };
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
+        let mut cache = lock();
+        if cache.len() >= CACHE_LIMIT && !cache.contains_key(&name) {
+            let oldest = cache.iter().min_by_key(|(_, (_, expires))| *expires).map(|(n, _)| n.clone());
+            if let Some(oldest) = oldest {
+                cache.remove(&oldest);
+            }
         }
         cache.insert(name, (key.clone(), expires));
         Some(key)
@@ -366,6 +372,34 @@ mod tests {
         assert!(leaf.validity().not_after.timestamp() < (late + ::time::Duration::days(30)).unix_timestamp());
         // After the end of the chain no certificate is issued at all.
         assert!(resolver.certified_key_at("youtube.com", now + ::time::Duration::days(800)).is_none());
+    }
+
+    #[test]
+    fn poisoned_cache_lock_does_not_stop_https() {
+        let (_dir, resolver) = setup();
+        let resolver = Arc::new(resolver);
+        let r = resolver.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = r.cache.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(resolver.cache.is_poisoned());
+        assert!(resolver.certified_key("youtube.com").is_some());
+    }
+
+    #[test]
+    fn full_cache_evicts_only_the_oldest_entry() {
+        let (_dir, resolver) = setup();
+        let start = OffsetDateTime::now_utc();
+        for i in 0..=CACHE_LIMIT {
+            let at = start + ::time::Duration::seconds(i as i64);
+            assert!(resolver.certified_key_at(&format!("n{i}.youtube.com"), at).is_some());
+        }
+        let cache = resolver.cache.lock().unwrap();
+        assert_eq!(cache.len(), CACHE_LIMIT);
+        assert!(!cache.contains_key("n0.youtube.com"), "the oldest entry goes");
+        assert!(cache.contains_key("n1.youtube.com") && cache.contains_key(&format!("n{CACHE_LIMIT}.youtube.com")));
     }
 
     #[test]
