@@ -100,7 +100,10 @@ async fn client_info(state: web::Data<State>, slug: web::Path<String>) -> HttpRe
     };
     let base = match &state.cfg.public_status_url {
         Some(url) => url.trim_end_matches('/').to_string(),
-        None => format!("http://{}", state.cfg.nextdns.gate_ip),
+        None => match state.cfg.nextdns.gate_ip {
+            std::net::IpAddr::V4(ip) => format!("http://{ip}"),
+            std::net::IpAddr::V6(ip) => format!("http://[{ip}]"),
+        },
     };
     json_response(
         StatusCode::OK,
@@ -378,6 +381,14 @@ mod tests {
         assert_eq!(json["domains"], serde_json::json!(["beta.example"]));
         let (status, _, _) = fetch!(rig, get("gate.example", "/api/client/slug-unknown00"));
         assert_eq!(status, 404);
+    }
+
+    #[actix_web::test]
+    async fn client_endpoint_brackets_an_ipv6_gate_address() {
+        let rig = rig_with(|cfg| cfg.nextdns.gate_ip = "fd00::1".parse().unwrap());
+        let (_, _, body) = fetch!(rig, get("gate.example", "/api/client/slug-aaaaaaaa"));
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["page_url"], "http://[fd00::1]/slug-aaaaaaaa/");
     }
 
     #[actix_web::test]
