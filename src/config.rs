@@ -153,7 +153,10 @@ impl Config {
             let mut domains: Vec<String> = Vec::with_capacity(client.domains.len());
             for domain in &client.domains {
                 let domain = normalize_domain(domain);
-                ensure!(is_valid_domain(&domain), "client {n}: invalid domain {domain:?}");
+                ensure!(
+                    domain.contains('.') && is_valid_domain(&domain),
+                    "client {n}: invalid domain {domain:?}"
+                );
                 if !domains.contains(&domain) {
                     domains.push(domain);
                 }
@@ -227,21 +230,39 @@ const PRIVATE_FOUND: &str = "PRIVATE key material found (WIF, xprv or seed phras
      remove it, the server takes only public addresses";
 
 /// WIF and extended private keys anywhere; seed phrases in comments and on bare lines.
+///
+/// Code is checked with the 3-8 letter heuristic and the BIP39 lists; comments only with
+/// the lists, because ordinary prose is made of short lowercase words as well.
 fn reject_private_text(text: &str) -> Result<()> {
     ensure!(!has_private_key(text), PRIVATE_FOUND);
     // Consecutive comment lines are read as one, a phrase may be wrapped.
     let mut comment = String::new();
-    for line in text.lines().map(str::trim) {
-        if !line.is_empty() && !line.starts_with('#') {
+    for (index, line) in text.lines().map(str::trim).enumerate() {
+        let number = index + 1;
+        if line.is_empty() || !line.starts_with('#') {
             comment.clear();
         }
-        if let Some((_, rest)) = line.split_once('#') {
+        let (code, rest) = line.split_once('#').unwrap_or((line, ""));
+        if line.contains('#') {
             comment.push(' ');
             comment.push_str(rest);
         }
-        ensure!(!has_seed_phrase(line) && !has_seed_phrase(&comment), PRIVATE_FOUND);
+        // The key of `key = value` is not part of a phrase (`label` is a BIP39 word).
+        let code = match code.split_once('=') {
+            Some((key, value)) if key.trim().chars().all(is_key_char) => value,
+            _ => code,
+        };
+        ensure!(!has_seed_phrase(code), PRIVATE_FOUND);
+        ensure!(
+            !has_seed_words(code) && !has_seed_words(&comment),
+            "{PRIVATE_FOUND} (line {number}: 12+ seed-list words)"
+        );
     }
     Ok(())
+}
+
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'
 }
 
 fn reject_private_table(table: &toml::Table) -> Result<()> {
@@ -263,19 +284,70 @@ fn reject_private_value(value: &toml::Value) -> Result<()> {
 }
 
 fn is_private(s: &str) -> bool {
-    has_private_key(s) || has_seed_phrase(s)
+    has_private_key(s) || has_seed_phrase(s) || has_seed_words(s)
 }
 
 fn has_private_key(text: &str) -> bool {
     const EXTENDED: [&str; 6] = ["xprv", "yprv", "zprv", "tprv", "uprv", "vprv"];
     text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| EXTENDED.iter().any(|p| token.starts_with(p)) || is_wif(token))
+        .any(|token| {
+            (token.len() >= 20 && EXTENDED.iter().any(|p| token.starts_with(p))) || is_wif(token)
+        })
 }
 
 fn is_wif(token: &str) -> bool {
     matches!(token.len(), 51 | 52)
         && base58::decode_check(token)
             .is_ok_and(|data| matches!(data.len(), 33 | 34) && matches!(data[0], 0x80 | 0xef))
+}
+
+const BIP39_ENGLISH: &str = include_str!("wordlists/english.txt");
+const BIP39_CZECH: &str = include_str!("wordlists/czech.txt");
+
+/// Lowercase and drop Czech/Slovak diacritics, so a phrase typed with them still matches.
+fn fold(word: &str) -> String {
+    word.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'ä' => 'a',
+            'č' => 'c',
+            'ď' => 'd',
+            'é' | 'ě' => 'e',
+            'í' => 'i',
+            'ĺ' | 'ľ' => 'l',
+            'ň' => 'n',
+            'ó' | 'ô' => 'o',
+            'ř' => 'r',
+            'š' => 's',
+            'ť' => 't',
+            'ú' | 'ů' => 'u',
+            'ý' => 'y',
+            'ž' => 'z',
+            c => c,
+        })
+        .collect()
+}
+
+/// 12 or more consecutive words from the BIP39 English or Czech list, whatever the
+/// punctuation or quoting around them.
+fn has_seed_words(text: &str) -> bool {
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+    static LISTS: OnceLock<[HashSet<&'static str>; 2]> = OnceLock::new();
+    let lists = LISTS.get_or_init(|| {
+        [BIP39_ENGLISH, BIP39_CZECH].map(|list| list.lines().map(str::trim).collect())
+    });
+    let mut runs = [0usize; 2];
+    for token in text.split(|c: char| !c.is_alphabetic()).filter(|t| !t.is_empty()) {
+        let word = fold(token);
+        for (run, list) in runs.iter_mut().zip(lists) {
+            *run = if list.contains(word.as_str()) { *run + 1 } else { 0 };
+        }
+        if runs.iter().any(|&run| run >= 12) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 12 or more consecutive words of 3-8 lowercase ASCII letters, like a BIP39 phrase.
@@ -503,6 +575,61 @@ mod tests {
         assert_private(&format!("{}key = {}\n", base(), keys[0]), &keys[0]);
 
         load_str(&in_label(&words(11))).unwrap();
+    }
+
+    /// Real BIP39 words, so that only the word-list check can catch them.
+    const PHRASE: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    const PHRASE_CZ: &str = "abdikace abeceda adresa agrese akce aktovka alej alkohol amputace ananas andulka anekdota";
+
+    #[test]
+    fn rejects_seed_with_punctuation_or_other_wordlist() {
+        let w: Vec<&str> = PHRASE.split(' ').collect();
+        let forms = [
+            format!("# seed = \"{PHRASE}\"\n{}", base()),
+            format!("# {PHRASE}.\n{}", base()),
+            format!("# \"{PHRASE}\"\n{}", base()),
+            format!("# {}\n# {}\n{}", w[..6].join(" "), w[6..].join(" "), base()),
+            format!("# {}\n{}", PHRASE.replace(' ', ", "), base()),
+            base().replace("label = \"Test\"", &format!("label = \"seed: {PHRASE}.\"")),
+            base().replace("label = \"Test\"", &format!("label = \"{PHRASE}\"")),
+            format!("# {}\n{}", PHRASE.to_uppercase(), base()),
+            format!("# {PHRASE_CZ}\n{}", base()),
+        ];
+        for text in forms {
+            let error = error_of(&text);
+            assert!(error.contains("PRIVATE"), "{error}\n{text}");
+            assert!(error.contains("seed-list words") || error.contains("seed phrase"), "{error}");
+            assert!(!error.contains("legal winner"), "{error}");
+        }
+        // A blank line ends the comment block.
+        let split = format!("# {}\n\n# {}\n{}", w[..6].join(" "), w[6..].join(" "), base());
+        load_str(&split).unwrap();
+    }
+
+    #[test]
+    fn ordinary_comments_pass() {
+        for comment in [
+            "how long the window stays open after the payment arrives from the client address",
+            "Public addresses only, never an xprv or seed.",
+            "cena za hodinu je tisic satoshi a okno se otevre po prijeti platby klienta",
+            "Cena za hodinu a minimum, okno se otevre po prijeti platby na adresu klienta.",
+        ] {
+            load_str(&format!("# {comment}\n{}", base())).unwrap();
+        }
+    }
+
+    #[test]
+    fn extended_key_prefix_needs_a_long_token() {
+        load_str(&format!("# xprv is never needed\n{}", base())).unwrap();
+        load_str(&base().replace("label = \"Test\"", "label = \"xprvshort\"")).unwrap();
+        assert!(error_of(&base().replace("label = \"Test\"", &format!("label = \"xprv{}\"", "A".repeat(20))))
+            .contains("PRIVATE"));
+    }
+
+    #[test]
+    fn rejects_single_label_domain() {
+        assert!(error_of(&base().replace("youtube.com", "com")).contains("domain"));
+        load_str(&base().replace("youtube.com", "a.co")).unwrap();
     }
 
     #[test]
