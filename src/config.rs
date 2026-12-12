@@ -141,9 +141,16 @@ impl Config {
         let network = parse_network(&self.chain.network)?;
         ensure!(self.chain.poll_seconds > 0, "chain.poll_seconds must be above 0");
         // The site directory is served over HTTP; the ledger must never be reachable there.
+        let site = resolve_path(&self.site_dir);
         ensure!(
-            !lexical_absolute(&self.db_path).starts_with(lexical_absolute(&self.site_dir)),
+            !resolve_path(&self.db_path).starts_with(&site),
             "db_path must not be inside site_dir"
+        );
+        // Likewise the CA key directory, in either direction.
+        let tls = resolve_path(&self.tls_dir);
+        ensure!(
+            !tls.starts_with(&site) && !site.starts_with(&tls),
+            "tls_dir and site_dir must not contain one another"
         );
 
         for (i, client) in self.clients.iter_mut().enumerate() {
@@ -213,6 +220,26 @@ fn lexical_absolute(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// `lexical_absolute` with the nearest existing ancestor canonicalized, so that a symlink
+/// cannot hide one directory inside another.
+fn resolve_path(path: &Path) -> PathBuf {
+    let lexical = lexical_absolute(path);
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = lexical.as_path();
+    loop {
+        if let Ok(real) = ancestor.canonicalize() {
+            return rest.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                ancestor = parent;
+            }
+            _ => return lexical,
+        }
+    }
 }
 
 pub(crate) fn normalize_domain(domain: &str) -> String {
@@ -682,6 +709,35 @@ mod tests {
         ] {
             load_str(&with(&format!("site_dir = \"{site}\"\ndb_path = \"{db}\""))).unwrap();
         }
+    }
+
+    #[test]
+    fn rejects_tls_dir_inside_site_dir() {
+        let with = |top: &str| format!("{top}\n{}", base());
+        for (site, tls) in [
+            ("site", "site/ca"),
+            ("site", "./site/../site/ca/x"),
+            ("/srv/site", "/srv/site"),
+            ("/srv/site/public", "/srv"),
+            ("site/public", "site"),
+        ] {
+            let text = with(&format!("site_dir = \"{site}\"\ntls_dir = \"{tls}\""));
+            let error = error_of(&text);
+            assert!(error.contains("tls_dir"), "{site} {tls}: {error}");
+        }
+        load_str(&with("site_dir = \"site\"\ntls_dir = \"ca\"")).unwrap();
+        load_str(&with("site_dir = \"/srv/site\"\ntls_dir = \"/srv/site2\"")).unwrap();
+        // A symlink does not hide the nesting.
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("ca")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let text = with(&format!(
+            "site_dir = \"{}\"\ntls_dir = \"{}\"",
+            real.display(),
+            dir.path().join("link/ca").display()
+        ));
+        assert!(error_of(&text).contains("tls_dir"));
     }
 
     #[test]

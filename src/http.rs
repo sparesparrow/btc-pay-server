@@ -158,6 +158,14 @@ fn safe_path(root: &Path, request_path: &str) -> Option<PathBuf> {
     if path.is_dir() {
         path.push("index.html");
     }
+    // Key material and the ledger are never served, wherever they were placed.
+    let secret = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["key", "db", "pem"].iter().any(|s| e.eq_ignore_ascii_case(s)));
+    if secret {
+        return None;
+    }
     Some(path)
 }
 
@@ -337,6 +345,19 @@ mod tests {
             assert_ne!(body, "SECRET", "{path}");
             assert_eq!(status, 404, "{path}");
         }
+    }
+
+    #[actix_web::test]
+    async fn safe_path_refuses_key_and_db() {
+        let rig = rig();
+        let site = rig.cfg.site_dir.clone();
+        for name in ["int.key", "paygate.db", "ca.pem", "X.KEY"] {
+            std::fs::write(site.join(name), "SECRET").unwrap();
+            let (status, _, body) = fetch!(rig, get("gate.example", &format!("/{name}")));
+            assert_eq!((status.as_u16(), body.as_str()), (404, "NOT-FOUND"), "{name}");
+        }
+        assert!(safe_path(&site, "/a/int.key").is_none());
+        assert!(safe_path(&site, "/style.css").is_some());
     }
 
     #[actix_web::test]
