@@ -1,0 +1,51 @@
+name: Pages
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo build --release
+    - name: Generate the site
+      env:
+        PAGES_TOML: ${{ secrets.PAYGATE_PAGES_TOML }}
+      run: |
+        # Public addresses only. Without the secret the example config is used.
+        if [ -n "$PAGES_TOML" ]; then
+          printf '%s\n' "$PAGES_TOML" > pages.toml
+        else
+          cp paygate.example.toml pages.toml
+        fi
+        # The artifact is always taken from ./site.
+        { echo 'site_dir = "site"'; grep -v '^site_dir' pages.toml; } > pages.final.toml
+        ./target/release/paygate gen --config pages.final.toml
+        rm -f pages.toml pages.final.toml
+    - uses: actions/configure-pages@v5
+    - uses: actions/upload-pages-artifact@v3
+      with:
+        path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - id: deployment
+      uses: actions/deploy-pages@v4

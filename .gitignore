@@ -5,3 +5,4 @@ paygate.toml
 ca.key
 *.key
 ca/
+site/

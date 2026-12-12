@@ -1,0 +1,65 @@
+# paygate
+
+Platba v bitcoinu na adresu klienta otevře na omezený čas přístup k doméně přes NextDNS. Server zná jen veřejné adresy, nikdy privátní klíč ani seed.
+
+Příkazy (`--config` je volitelný, výchozí `paygate.toml`):
+
+```
+paygate gen            # vygeneruje statický web do site_dir
+paygate serve          # gen + hlídání plateb + HTTP
+paygate check-nextdns  # vypíše profily, které API klíč vidí; kód 2 = klíč je širší nebo slabší, než má být
+```
+
+## Jak to funguje
+
+1. Každý klient má vlastní adresu, doménu (včetně subdomén), cenu a minimální částku (`paygate.example.toml`).
+2. Watcher každých `chain.poll_seconds` zjišťuje příchozí platby přes Esplora API (výchozí mempool.space). Platba od `min_sats` se započítá právě jednou (podle txid, náhrada RBF se nepočítá znovu) a prodlouží okno o `sats / price_sats_per_hour` hodin.
+3. Po otevření okna watcher upraví NextDNS, po vypršení ho zase zavře. Při startu se zavře vše, co nemá otevřené okno.
+4. Volitelný `webhook` klienta dostane upozornění o otevření okna.
+
+## Dva režimy
+
+### A: `rewrite_to_gate` (výchozí), veřejná brána na VPS
+
+Zavřená doména se v NextDNS přepíše (rewrite) na `nextdns.gate_ip`. Prohlížeč dorazí na bránu, která na jakékoli cestě pod doménou klienta ukáže jeho stránku s adresou a QR kódem (`Cache-Control: no-store`). Po zaplacení se rewrite smaže.
+
+- Brána musí poslouchat na portu 80 pod `gate_ip` (`serve` zkusí i `0.0.0.0:80`, neúspěch jen varuje) a `gate_ip` musí být z klientova zařízení dosažitelná (LAN, Tailscale, nebo veřejná IP VPS).
+- HTTPS na zablokované doméně prohlížeč odmítne bez důvěryhodného certifikátu, viz varianty v `docs/`. Stránka na `http://` funguje hned.
+- Nasazení: `deploy/paygate.service` (systemd, běží pod dočasným uživatelem, port 80 přes `CAP_NET_BIND_SERVICE`).
+
+```
+sudo install -m 755 target/release/paygate /usr/local/bin/paygate
+sudo install -d /etc/paygate && sudo install -m 640 paygate.example.toml /etc/paygate/paygate.toml   # a upravit
+sudo install -m 600 deploy/paygate.env.example /etc/paygate.env                                       # a doplnit klíč
+sudo install -m 644 deploy/paygate.service /etc/systemd/system/paygate.service
+sudo systemctl daemon-reload && sudo systemctl enable --now paygate
+```
+
+V `paygate.toml` nastav `db_path = "/var/lib/paygate/paygate.db"` a `site_dir = "/var/lib/paygate/site"`.
+
+### B: `denylist_pause`, odkaz z Pages bez serveru
+
+Doména leží v NextDNS na denylistu; zavřeno = položka je aktivní, otevřeno = pozastavená (`active: false`). Chybějící položku si watcher při zavírání vytvoří. Stránku s adresou hostuje GitHub Pages nebo Vercel a klient na ni dostane odkaz (`page_url` v `GET /api/client/{slug}`). Server s watcherem je i tady potřeba, ale nemusí být veřejný.
+
+- Pages: workflow `.github/workflows/pages.yml` při pushi na `main` spustí `paygate gen` s konfigurací ze secretu `PAYGATE_PAGES_TOML` (bez něj z `paygate.example.toml`) a nasadí `site/`.
+- Vercel: `vercel.json` ukazuje na `site/`; adresář se necommituje (`.gitignore`), vygeneruj ho `paygate gen` a nasaď.
+- `public_status_url` v konfiguraci určuje, odkud stránka čte stav okna (`/api/status/{slug}`); bez něj stav nezobrazuje. Origin stránky musí být v `allowed_origins`.
+
+## Klíč NextDNS (runbook)
+
+Klíč se nikdy nedává do `paygate.toml`, repa ani logu; jen `NEXTDNS_API_KEY` v prostředí (`/etc/paygate.env`, `chmod 600`).
+
+1. Na nextdns.io vytvoř samostatný účet nebo sdílej profil jen s rolí editor a klíč vytvoř pro něj, ať klíč nedosáhne na jiné profily.
+2. Ověř rozsah: `NEXTDNS_API_KEY=... paygate check-nextdns --config paygate.toml`. Kód 2 a varování znamenají, že klíč vidí i jiné profily nebo nemá roli owner/editor.
+3. Rotace: vytvoř nový klíč, zapiš ho do `/etc/paygate.env`, `systemctl restart paygate`, starý klíč smaž v NextDNS.
+4. Při podezření na únik klíč hned smaž v NextDNS; server po restartu s chybným klíčem jen loguje chyby a nic dalšího nezmění.
+5. Nejdřív vyzkoušej `nextdns.dry_run = true`: nic se nezapisuje, jen loguje, co by se stalo.
+
+## Bezpečnostní poznámky
+
+- Adresa v `paygate.example.toml` je testovací vektor z veřejných klíčů BIP84. Nikdy na ni neplať, kdokoli zná její privátní klíč. Před použitím ji nahraď adresou z vlastní peněženky.
+- Konfigurace obsahující něco, co vypadá jako WIF, xprv nebo seed (12 a více slov z BIP39), se odmítne chybou `PRIVATE`. Obsah se do chyby neopisuje.
+- Slug v adrese stránky je jen nahodilý token proti uhodnutí (`openssl rand -hex 8`), ne tajemství; stránka klienta neobsahuje žádného jiného klienta.
+- `min_confirmations = 0` otevře okno už po zachycení transakce v mempoolu. Pro vyšší částky nastav 1 a víc, nepotvrzená platba může být nahrazena.
+- Stav (`/api/status/{slug}`) a `/api/client/{slug}` vrací jen otevřeno/zavřeno a domény daného klienta. CORS povoluje `allowed_origins` a `http(s)://` domény klientů.
+- Repo je veřejné: do repa nepatří klíče, skutečné domény klientů ani jejich adresy. Skutečnou konfiguraci drž mimo git (`paygate.toml` je v `.gitignore`).
