@@ -9,11 +9,16 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use log::{info, warn};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// The closed state is confirmed with NextDNS again every this many ticks.
+const REASSERT_EVERY: u64 = 60;
+/// Failed closes in a row before the webhook hears of it.
+const CLOSE_FAILED_AFTER: u32 = 3;
 
 /// What one tick did. `credited` holds `(slug, txid)`, the others slugs.
 #[derive(Debug, Default)]
@@ -31,6 +36,9 @@ pub struct Watcher {
     nextdns: Arc<NextDns>,
     http: reqwest::Client,
     closed_on_start: AtomicBool,
+    ticks: AtomicU64,
+    /// Failed closes in a row, per slug.
+    close_failures: Mutex<HashMap<String, u32>>,
 }
 
 impl Watcher {
@@ -55,6 +63,8 @@ impl Watcher {
                 .build()
                 .expect("TLS backend of the HTTP client"),
             closed_on_start: AtomicBool::new(false),
+            ticks: AtomicU64::new(0),
+            close_failures: Mutex::new(HashMap::new()),
         }
     }
 
@@ -62,6 +72,11 @@ impl Watcher {
     /// reported, never fatal, and retried by the next tick.
     pub async fn tick(&self, now: DateTime<Utc>) -> TickReport {
         let mut report = TickReport::default();
+        // Someone may have changed NextDNS by hand: confirm the closed state now and then.
+        let before = self.ticks.fetch_add(1, Ordering::Relaxed);
+        if before > 0 && before % REASSERT_EVERY == 0 {
+            self.closed_on_start.store(false, Ordering::Relaxed);
+        }
         self.credit_payments(now, &mut report).await;
         self.close_on_start(now, &mut report).await;
         self.reconcile(now, &mut report).await;
@@ -155,11 +170,37 @@ impl Watcher {
                     }
                 }
                 // Ended: close even if opening never fully succeeded.
-                Some(_) => self.close(client, now, report).await,
+                Some(_) => {
+                    let result = self.close(client, now, report).await;
+                    self.note_close(client, result.is_err()).await;
+                    result
+                }
                 None => Ok(()),
             };
             if let Err(e) = result {
                 report.errors.push(format!("{}: {e:#}", row.slug));
+            }
+        }
+    }
+
+    /// Counts failed closes in a row; the webhook hears of it once per streak.
+    async fn note_close(&self, client: &Client, failed: bool) {
+        let streak = {
+            let mut failures = self.close_failures.lock().unwrap_or_else(|e| e.into_inner());
+            if failed {
+                let count = failures.entry(client.slug.clone()).or_insert(0);
+                *count += 1;
+                *count
+            } else {
+                failures.remove(&client.slug);
+                0
+            }
+        };
+        if streak == CLOSE_FAILED_AFTER {
+            if let Some(url) = &client.webhook {
+                if let Err(e) = self.post_webhook(url, json!({"event": "close_failed", "slug": client.slug})).await {
+                    warn!("{}: {e:#}", client.slug);
+                }
             }
         }
     }
@@ -198,9 +239,14 @@ impl Watcher {
     }
 
     async fn notify_open(&self, url: &str, slug: &str, until: DateTime<Utc>) -> Result<()> {
+        self.post_webhook(url, json!({"event": "open", "slug": slug, "open_until": until}))
+            .await
+    }
+
+    async fn post_webhook(&self, url: &str, body: serde_json::Value) -> Result<()> {
         self.http
             .post(url)
-            .json(&json!({"event": "open", "slug": slug, "open_until": until}))
+            .json(&body)
             .send()
             .await
             .and_then(|response| response.error_for_status())
@@ -683,6 +729,55 @@ mod tests {
         assert!(watcher.tick(at(2)).await.errors.is_empty());
         let requests = rig.server.received_requests().await.unwrap();
         assert_eq!(requests.iter().filter(|r| r.method.as_str() == "POST").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn closed_state_is_reasserted_periodically() {
+        let rig = Rig::new(vec![paused()]).await;
+        rig.accept_all().await;
+        let (watcher, _ledger) = rig.start();
+        // Closed at start, then left alone for a while.
+        for minute in 0..60 {
+            watcher.tick(at(minute)).await;
+        }
+        assert_eq!(rig.patches().await, [change("a.example", BLOCK)]);
+        watcher.tick(at(60)).await;
+        assert_eq!(
+            rig.patches().await,
+            [change("a.example", BLOCK), change("a.example", BLOCK)]
+        );
+        watcher.tick(at(61)).await;
+        assert_eq!(rig.patches().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn repeated_close_failure_fires_webhook_once() {
+        let mut rig = Rig::new(vec![paused()]).await;
+        rig.cfg.clients[0].webhook = Some(format!("{}/hook", rig.server.uri()));
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .and(body_json(json!({"event": "close_failed", "slug": SLUG})))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&rig.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&rig.server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(body_json(json!({"active": true})))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&rig.server)
+            .await;
+        rig.accept_all().await;
+        rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
+        let (watcher, _ledger) = rig.start();
+        watcher.tick(at(0)).await;
+        for minute in [60, 61, 62, 63, 64] {
+            watcher.tick(at(minute)).await;
+        }
     }
 
     #[tokio::test]
