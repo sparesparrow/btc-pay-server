@@ -3,12 +3,23 @@
 
 use anyhow::{bail, Context, Result};
 use bitcoin::Network;
+use log::warn;
 use serde::Deserialize;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Esplora returns at most this many confirmed transactions per page of
+/// `/address/:addr/txs`; the further pages are not fetched.
+const ESPLORA_PAGE: usize = 25;
+
+/// A full page of confirmed transactions without a single payment: newer
+/// traffic may have pushed payments off the page.
+fn page_may_hide_payments(confirmed: usize, payments: usize) -> bool {
+    confirmed >= ESPLORA_PAGE && payments == 0
+}
 
 /// One transaction paying a watched address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +81,7 @@ impl Esplora {
 
         let mut tip = None;
         let mut incoming = Vec::new();
+        let page_confirmed = txs.iter().filter(|tx| tx.status.confirmed).count();
         for tx in txs {
             let sats = tx
                 .vout
@@ -115,6 +127,10 @@ impl Esplora {
                 confirmations,
                 spends,
             });
+        }
+        let confirmed = page_confirmed;
+        if page_may_hide_payments(confirmed, incoming.len()) {
+            warn!("{address}: {confirmed} confirmed transactions and no payment on the first Esplora page; later payments may be missed");
         }
         Ok(incoming)
     }
@@ -268,6 +284,13 @@ mod tests {
         // The outgoing transaction pays nothing to the address.
         assert_eq!(list.len(), 3);
         assert!(list.iter().all(|i| i.txid != "c".repeat(64)));
+    }
+
+    #[test]
+    fn full_page_without_payments_is_suspicious() {
+        assert!(page_may_hide_payments(ESPLORA_PAGE, 0));
+        assert!(!page_may_hide_payments(ESPLORA_PAGE, 1));
+        assert!(!page_may_hide_payments(ESPLORA_PAGE - 1, 0));
     }
 
     #[tokio::test]
