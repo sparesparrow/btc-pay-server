@@ -194,7 +194,7 @@ fn serve(config: config::Config) -> Result<ExitCode> {
         };
         if let Some(tls_config) = tls_config {
             // A failed bind (no privilege, port taken) must not stop the http side.
-            match std::net::TcpListener::bind("0.0.0.0:443") {
+            match std::net::TcpListener::bind("0.0.0.0:443").and_then(prepare_listener) {
                 Ok(listener) => {
                     server = server
                         .listen_rustls_0_23(listener, (*tls_config).clone())
@@ -210,13 +210,21 @@ fn serve(config: config::Config) -> Result<ExitCode> {
     })
 }
 
+/// A listener handed to actix must be non-blocking and have a readable address; any
+/// failure here is reported to the caller, which skips that port instead of stopping.
+fn prepare_listener(listener: std::net::TcpListener) -> std::io::Result<std::net::TcpListener> {
+    listener.set_nonblocking(true)?;
+    listener.local_addr()?;
+    Ok(listener)
+}
+
 /// The gate page must come up on plain `http://<domain>/`, so port 80 is tried as well.
 /// Failure (no privilege, port taken) is a warning only.
 fn extra_port_80(listen: &str) -> Option<std::net::TcpListener> {
     if listen.parse::<std::net::SocketAddr>().is_ok_and(|a| a.port() == 80 && a.ip().is_unspecified()) {
         return None;
     }
-    match std::net::TcpListener::bind("0.0.0.0:80") {
+    match std::net::TcpListener::bind("0.0.0.0:80").and_then(prepare_listener) {
         Ok(listener) => Some(listener),
         Err(e) => {
             warn!("not listening on 0.0.0.0:80 ({e}); gate pages need port 80 on {listen}'s host");
@@ -255,4 +263,19 @@ fn check_nextdns(config: &config::Config) -> Result<ExitCode> {
     } else {
         ExitCode::from(2)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_listener_is_nonblocking_and_has_an_address() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = prepare_listener(listener).unwrap();
+        assert!(listener.local_addr().unwrap().port() != 0);
+        // A blocking listener would hang here; a non-blocking one reports WouldBlock.
+        let err = listener.accept().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
 }
