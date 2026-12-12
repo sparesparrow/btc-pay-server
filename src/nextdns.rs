@@ -115,8 +115,8 @@ impl NextDns {
             let body = json!({"active": !open});
             let result = match self.call(Method::PATCH, &path, Some(body)).await {
                 // Nothing to unblock when there is no entry; closing creates it.
-                Err(e) if is_not_found(&e) && open => Ok(None),
-                Err(e) if is_not_found(&e) => {
+                Err(e) if open && is_missing_entry(&e) => Ok(None),
+                Err(e) if !open && is_not_found(&e) => {
                     let list = format!("/profiles/{}/denylist", self.profile);
                     let entry = json!({"id": domain, "active": true});
                     self.call(Method::POST, &list, Some(entry)).await
@@ -247,6 +247,13 @@ impl std::error::Error for ApiError {}
 
 fn is_not_found(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ApiError>().is_some_and(|e| e.0 == 404)
+}
+
+/// A 404 that says the entry is missing, as opposed to a wrong profile or path.
+fn is_missing_entry(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ApiError>()
+        .is_some_and(|e| e.0 == 404 && e.1.as_deref().is_some_and(|codes| codes.contains("notFound")))
 }
 
 #[derive(Deserialize)]
@@ -493,12 +500,24 @@ mod tests {
     async fn denylist_open_missing_entry_is_ok() {
         let server = MockServer::start().await;
         Mock::given(method("PATCH"))
-            .respond_with(ResponseTemplate::new(404))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"errors": [{"code": "notFound"}]})))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
         dns(&server).apply(&pausing(&["a.example"]), true, gate()).await.unwrap();
+        // A 404 without the notFound code is something else (wrong profile, wrong path).
+        for body in [None, Some(json!({"errors": [{"code": "invalid"}]}))] {
+            let server = MockServer::start().await;
+            let response = match body {
+                Some(body) => ResponseTemplate::new(404).set_body_json(body),
+                None => ResponseTemplate::new(404),
+            };
+            Mock::given(method("PATCH")).respond_with(response).expect(1).mount(&server).await;
+            Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).expect(0).mount(&server).await;
+            let error = dns(&server).apply(&pausing(&["a.example"]), true, gate()).await.unwrap_err();
+            assert!(format!("{error:#}").contains("404"), "{error:#}");
+        }
         // Other failures still count.
         let server = MockServer::start().await;
         Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
