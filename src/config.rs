@@ -289,10 +289,20 @@ fn is_private(s: &str) -> bool {
 
 fn has_private_key(text: &str) -> bool {
     const EXTENDED: [&str; 6] = ["xprv", "yprv", "zprv", "tprv", "uprv", "vprv"];
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| {
-            (token.len() >= 20 && EXTENDED.iter().any(|p| token.starts_with(p))) || is_wif(token)
-        })
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|token| {
+        (token.len() >= 20
+            && token
+                .get(..4)
+                .is_some_and(|p| EXTENDED.iter().any(|e| p.eq_ignore_ascii_case(e))))
+            || is_wif(token)
+            || is_extended_private(token)
+    })
+}
+
+/// A BIP32 serialization (78 bytes) whose key byte is 0x00, whatever its version prefix.
+fn is_extended_private(token: &str) -> bool {
+    token.len() >= 100
+        && base58::decode_check(token).is_ok_and(|data| data.len() == 78 && data[45] == 0x00)
 }
 
 fn is_wif(token: &str) -> bool {
@@ -624,6 +634,34 @@ mod tests {
         load_str(&base().replace("label = \"Test\"", "label = \"xprvshort\"")).unwrap();
         assert!(error_of(&base().replace("label = \"Test\"", &format!("label = \"xprv{}\"", "A".repeat(20))))
             .contains("PRIVATE"));
+    }
+
+    /// An extended key with an arbitrary version, so that no prefix gives it away.
+    fn extended(version: [u8; 4], key_byte: u8) -> String {
+        let mut data = version.to_vec();
+        data.extend([0u8; 9]); // depth, fingerprint, child number
+        data.extend([0x22; 32]); // chain code
+        data.push(key_byte);
+        data.extend([0x33; 32]);
+        base58::encode_check(&data)
+    }
+
+    #[test]
+    fn extended_private_key_with_unknown_version_is_rejected() {
+        let private = extended([1, 2, 3, 4], 0x00);
+        assert!(private.len() >= 100);
+        assert_private(&base().replace("label = \"Test\"", &format!("label = \"{private}\"")), &private);
+        assert_private(&format!("# {private}\n{}", base()), &private);
+        // A public extended key (key byte 02) with the same odd version is fine.
+        let public = extended([1, 2, 3, 4], 0x02);
+        load_str(&base().replace("label = \"Test\"", &format!("label = \"{public}\""))).unwrap();
+        // Prefixes in any letter case.
+        for prefix in ["Yprv", "ZPRV", "Uprv", "vPrv", "XPRV"] {
+            let key = format!("{prefix}{}", "A".repeat(40));
+            assert_private(&base().replace("label = \"Test\"", &format!("label = \"{key}\"")), &key);
+        }
+        // Long ordinary text that is no base58 check string passes.
+        load_str(&base().replace("label = \"Test\"", &format!("label = \"{}\"", "A".repeat(110)))).unwrap();
     }
 
     #[test]
