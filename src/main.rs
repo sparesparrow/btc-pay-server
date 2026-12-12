@@ -138,7 +138,8 @@ fn check_nextdns(config: &config::Config) -> Result<ExitCode> {
     for (id, name, role) in &profiles {
         println!("{id}\t{role}\t{name}");
     }
-    let warnings = nextdns::scope_warnings(&profiles, profile);
+    let mut warnings = nextdns::scope_warnings(&profiles, profile);
+    warnings.extend(runtime.block_on(dns.profile_warnings(config))?);
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }

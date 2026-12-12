@@ -159,6 +159,52 @@ impl NextDns {
             .collect())
     }
 
+    /// Settings that would break the gate: a gate domain on the denylist (NextDNS
+    /// would block it before the rewrite applies) and an enabled NextDNS block page
+    /// (certificate errors on blocked HTTPS sites without the NextDNS Root CA).
+    /// An API failure is an error, never an empty list.
+    pub async fn profile_warnings(&self, cfg: &Config) -> Result<Vec<String>> {
+        let body = self
+            .call(Method::GET, &format!("/profiles/{}", self.profile), None)
+            .await
+            .context("cannot read the NextDNS profile")?
+            .context("empty response")?;
+        let data = body.get("data").context("unexpected response shape")?;
+        let denylist: Vec<String> = data
+            .get("denylist")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("id")?.as_str())
+            .map(normalize_domain)
+            .collect();
+        let mut warnings = Vec::new();
+        for client in cfg.clients.iter().filter(|c| c.mode == Mode::RewriteToGate) {
+            for domain in &client.domains {
+                let related = denylist.iter().find(|entry| {
+                    domain == *entry
+                        || domain.ends_with(&format!(".{entry}"))
+                        || entry.ends_with(&format!(".{domain}"))
+                });
+                if let Some(entry) = related {
+                    warnings.push(format!(
+                        "{domain} is rewritten to the gate, but the denylist has {entry}; remove it from the denylist"
+                    ));
+                }
+            }
+        }
+        let block_page = data
+            .pointer("/settings/blockPage/enabled")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if block_page {
+            warnings.push(
+                "NextDNS block page is enabled; turn it off, otherwise blocked HTTPS sites show a certificate error without the NextDNS Root CA".into(),
+            );
+        }
+        Ok(warnings)
+    }
+
     async fn list<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
         let body = self
             .call(Method::GET, path, None)
@@ -735,5 +781,72 @@ mod tests {
         let weak = scope_warnings(&[p("abc123", "viewer")], "abc123");
         assert!(weak.len() == 1 && weak[0].contains("viewer"), "{weak:?}");
         assert!(!scope_warnings(&[], "abc123").is_empty());
+    }
+    async fn mount_profile(server: &MockServer, data: Value) {
+        Mock::given(method("GET"))
+            .and(path("/profiles/abc123"))
+            .and(header("X-Api-Key", KEY))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": data})))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn check_warns_gate_domain_in_denylist() {
+        let server = MockServer::start().await;
+        mount_profile(
+            &server,
+            json!({"denylist": [
+                {"id": "example.com", "active": true},
+                {"id": "sub.b.example", "active": true},
+                {"id": "unrelated.example", "active": true}
+            ], "settings": {"blockPage": {"enabled": false}}}),
+        )
+        .await;
+        let cfg = config(vec![
+            rewriting(&["www.example.com", "b.example"]),
+            pausing(&["unrelated.example"]),
+        ]);
+        let warnings = dns(&server).profile_warnings(&cfg).await.unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("www.example.com") && w.contains("example.com")));
+        assert!(warnings.iter().any(|w| w.contains("b.example")));
+        assert!(warnings.iter().all(|w| !w.contains("unrelated.example") && !w.contains(KEY)));
+    }
+
+    #[tokio::test]
+    async fn check_warns_block_page_enabled() {
+        let server = MockServer::start().await;
+        mount_profile(&server, json!({"denylist": [], "settings": {"blockPage": {"enabled": true}}})).await;
+        let cfg = config(vec![rewriting(&["a.example"])]);
+        let warnings = dns(&server).profile_warnings(&cfg).await.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("block page") && warnings[0].contains("Root CA"));
+        assert!(!warnings[0].contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn check_clean_profile_has_no_warnings() {
+        let server = MockServer::start().await;
+        mount_profile(
+            &server,
+            json!({"denylist": [{"id": "other.example"}], "settings": {"blockPage": {"enabled": false}}}),
+        )
+        .await;
+        let cfg = config(vec![rewriting(&["a.example"])]);
+        assert!(dns(&server).profile_warnings(&cfg).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_api_error_is_error_not_silence() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/profiles/abc123"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let cfg = config(vec![rewriting(&["a.example"])]);
+        let error = dns(&server).profile_warnings(&cfg).await.unwrap_err();
+        assert!(!format!("{error:#}").contains(KEY));
     }
 }
