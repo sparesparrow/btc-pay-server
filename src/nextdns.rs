@@ -75,15 +75,23 @@ impl NextDns {
                 .filter(|r| normalize_domain(&r.name) == *domain)
                 .collect();
             if open {
+                let mut foreign = None;
                 for rewrite in same_name {
                     // Rewrites pointing elsewhere are not ours and stay.
                     if !rewrite.points_to(gate_ip) {
+                        foreign.get_or_insert(rewrite);
                         continue;
                     }
                     let target = format!("{path}/{}", rewrite.id);
                     if let Err(e) = self.call(Method::DELETE, &target, None).await {
                         failures.push(format!("{domain}: {e:#}"));
                     }
+                }
+                if let Some(rewrite) = foreign {
+                    failures.push(format!(
+                        "{domain}: rewrite to {} is not ours, domain stays redirected",
+                        rewrite.content
+                    ));
                 }
             } else if same_name.is_empty() {
                 let body = json!({"name": domain, "content": gate_ip.to_string()});
@@ -396,8 +404,30 @@ mod tests {
             .mount(&server)
             .await;
         let client = rewriting(&["a.example"]);
-        dns(&server).apply(&client, true, gate()).await.unwrap();
+        let error = dns(&server).apply(&client, true, gate()).await.unwrap_err();
+        // Foreign rewrites are left alone, but the domain stays redirected.
         assert_eq!(writes(&server).await, [format!("DELETE {REWRITES}/own")]);
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("a.example: rewrite to 10.0.0.1 is not ours, domain stays redirected"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_without_foreign_rewrites_succeeds() {
+        let server = MockServer::start().await;
+        let listed = vec![
+            rewrite("own", "a.example", "192.168.1.10"),
+            rewrite("other-name", "other.example", "10.0.0.1"),
+        ];
+        mount_list(&server, listed).await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let client = rewriting(&["a.example"]);
+        dns(&server).apply(&client, true, gate()).await.unwrap();
     }
 
     #[tokio::test]
