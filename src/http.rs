@@ -98,16 +98,9 @@ async fn client_info(state: web::Data<State>, slug: web::Path<String>) -> HttpRe
     let Some(client) = state.cfg.clients.iter().find(|c| c.slug == slug) else {
         return HttpResponse::NotFound().finish();
     };
-    let base = match &state.cfg.public_status_url {
-        Some(url) => url.trim_end_matches('/').to_string(),
-        None => match state.cfg.nextdns.gate_ip {
-            std::net::IpAddr::V4(ip) => format!("http://{ip}"),
-            std::net::IpAddr::V6(ip) => format!("http://[{ip}]"),
-        },
-    };
     json_response(
         StatusCode::OK,
-        json!({"domains": client.domains, "page_url": format!("{base}/{slug}/")}),
+        json!({"domains": client.domains, "page_url": state.cfg.page_url(&slug)}),
     )
 }
 
@@ -228,6 +221,7 @@ mod tests {
             db_path: dir.path().join("paygate.db"),
             tls_dir: "ca".into(),
             public_status_url: None,
+            public_page_url: None,
             allowed_origins: vec!["https://gate.example".into()],
             chain: ChainConfig::default(),
             nextdns: NextDnsConfig {
@@ -419,6 +413,17 @@ mod tests {
         assert_eq!(json["domains"], serde_json::json!(["beta.example"]));
         let (status, _, _) = fetch!(rig, get("gate.example", "/api/client/slug-unknown00"));
         assert_eq!(status, 404);
+    }
+
+    #[actix_web::test]
+    async fn client_endpoint_uses_public_page_url() {
+        let rig = rig_with(|cfg| {
+            cfg.public_status_url = Some("https://gate.example".into());
+            cfg.public_page_url = Some("https://pages.example/paygate/".into());
+        });
+        let (_, _, body) = fetch!(rig, get("gate.example", "/api/client/slug-aaaaaaaa"));
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["page_url"], "https://pages.example/paygate/slug-aaaaaaaa/");
     }
 
     #[actix_web::test]

@@ -216,6 +216,7 @@ mod tests {
             db_path: "paygate.db".into(),
             tls_dir: "ca".into(),
             public_status_url: None,
+            public_page_url: None,
             allowed_origins: Vec::new(),
             chain: ChainConfig::default(),
             nextdns: NextDnsConfig {

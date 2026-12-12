@@ -22,6 +22,9 @@ pub struct Config {
     pub tls_dir: PathBuf,
     #[serde(default)]
     pub public_status_url: Option<String>,
+    /// Where the client pages are hosted when that is not the gate (GitHub Pages, Vercel).
+    #[serde(default)]
+    pub public_page_url: Option<String>,
     /// Extra origins allowed to read the status API from a browser.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
@@ -141,6 +144,17 @@ impl Config {
         let network = parse_network(&self.chain.network)?;
         ensure!(self.chain.poll_seconds > 0, "chain.poll_seconds must be above 0");
         // The site directory is served over HTTP; the ledger must never be reachable there.
+        for (name, url) in [
+            ("public_status_url", &self.public_status_url),
+            ("public_page_url", &self.public_page_url),
+        ] {
+            if let Some(url) = url {
+                ensure!(
+                    url.starts_with("http://") || url.starts_with("https://"),
+                    "{name} must start with http:// or https://"
+                );
+            }
+        }
         let site = resolve_path(&self.site_dir);
         ensure!(
             !resolve_path(&self.db_path).starts_with(&site),
@@ -195,6 +209,26 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Address of the gate or of the status API, without a trailing slash.
+    pub fn status_base(&self) -> String {
+        match &self.public_status_url {
+            Some(url) => url.trim_end_matches('/').to_string(),
+            None => match self.nextdns.gate_ip {
+                IpAddr::V4(ip) => format!("http://{ip}"),
+                IpAddr::V6(ip) => format!("http://[{ip}]"),
+            },
+        }
+    }
+
+    /// The client's page: under `public_page_url` when set, else next to the status API.
+    pub fn page_url(&self, slug: &str) -> String {
+        let base = match &self.public_page_url {
+            Some(url) => url.trim_end_matches('/').to_string(),
+            None => self.status_base(),
+        };
+        format!("{base}/{slug}/")
     }
 
     /// The client whose domain, or a subdomain of it, the `Host` header names.
@@ -709,6 +743,22 @@ mod tests {
         ] {
             load_str(&with(&format!("site_dir = \"{site}\"\ndb_path = \"{db}\""))).unwrap();
         }
+    }
+
+    #[test]
+    fn page_url_prefers_public_page_url() {
+        let top = |extra: &str| format!("{extra}\n{}", base());
+        let cfg = load_str(&top("")).unwrap();
+        assert_eq!(cfg.page_url("s"), format!("{}/s/", cfg.status_base()));
+        let cfg = load_str(&top("public_status_url = \"https://gate.example/\"")).unwrap();
+        assert_eq!(cfg.page_url("s"), "https://gate.example/s/");
+        let cfg = load_str(&top(
+            "public_status_url = \"https://gate.example\"\npublic_page_url = \"https://me.github.io/paygate/\"",
+        ))
+        .unwrap();
+        assert_eq!(cfg.page_url("s"), "https://me.github.io/paygate/s/");
+        assert_eq!(cfg.status_base(), "https://gate.example");
+        assert!(error_of(&top("public_page_url = \"javascript:alert(1)\"")).contains("public_page_url"));
     }
 
     #[test]

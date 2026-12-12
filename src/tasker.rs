@@ -8,7 +8,6 @@
 
 use crate::config::{Client, Config};
 use anyhow::{bail, Context, Result};
-use std::net::IpAddr;
 
 const PAYMENT_TEXT: &str = "Zaplať a odemkni";
 const CONDITION: &str = "%http_data !~ *\"open\":true*";
@@ -55,16 +54,9 @@ pub fn project_xml(status_url: &str, page_url: &str, apps: &[String]) -> Result<
 /// An IPv6 gate address is bracketed, as a URL needs.
 pub fn client_urls(config: &Config, slug: &str) -> Result<(String, String)> {
     let client = find_client(config, slug)?;
-    let base = match &config.public_status_url {
-        Some(url) => url.trim_end_matches('/').to_string(),
-        None => match config.nextdns.gate_ip {
-            IpAddr::V4(ip) => format!("http://{ip}"),
-            IpAddr::V6(ip) => format!("http://[{ip}]"),
-        },
-    };
     Ok((
-        format!("{base}/api/status/{}", client.slug),
-        format!("{base}/{}/", client.slug),
+        format!("{}/api/status/{}", config.status_base(), client.slug),
+        config.page_url(&client.slug),
     ))
 }
 
@@ -353,6 +345,18 @@ mod tests {
             client_urls(&load(&v6), SLUG).unwrap().0,
             format!("http://[2001:db8::1]/api/status/{SLUG}")
         );
+    }
+
+    #[test]
+    fn tasker_page_url_follows_public_page_url() {
+        let text = replaced(
+            EXAMPLE,
+            "# public_status_url = \"https://gate.example\"",
+            "public_status_url = \"https://gate.example\"\npublic_page_url = \"https://pages.example/x\"",
+        );
+        let (status, page) = client_urls(&load(&text), SLUG).unwrap();
+        assert_eq!(status, STATUS);
+        assert_eq!(page, format!("https://pages.example/x/{SLUG}/"));
     }
 
     #[test]

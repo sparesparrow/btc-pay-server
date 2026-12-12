@@ -5,6 +5,8 @@ listen = "0.0.0.0:8080"
 site_dir = "site"
 db_path = "paygate.db"
 # public_status_url = "https://gate.example"
+# Only when the client pages live elsewhere (GitHub Pages, Vercel); the daemon holds the status API.
+# public_page_url = "https://example.github.io/paygate"
 allowed_origins = []
 
 [chain]
