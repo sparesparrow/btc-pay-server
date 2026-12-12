@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{{TITLE}}</title>
+{{STYLE}}
+</head>
+<body>
+<main>
+<h1>{{TITLE}}</h1>
+<div class="card">
+<p id="locked" class="locked">Doména je zamčená. Pošli aspoň {{MIN_SATS}} sats na adresu, odemkne se do minuty.</p>
+<p id="status" data-url="{{STATUS_URL}}" hidden></p>
+<div class="qr-wrap">{{QR}}</div>
+<div class="addr">{{ADDRESS}}</div>
+<a id="copy" class="btn" href="#copy" data-copy="{{ADDRESS}}">Zkopírovat adresu</a>
+<a class="btn primary" href="{{URI}}">Otevřít v peněžence</a>
+<p>{{PRICE}} sats = 1 hodina, minimum {{MIN_SATS}} sats</p>
+<p class="muted">Okno se otevře po zachycení platby, obvykle do minuty.</p>
+</div>
+{{LINKS}}
+</main>
+{{SCRIPT}}
+</body>
+</html>

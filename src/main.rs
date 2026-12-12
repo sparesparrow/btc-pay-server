@@ -12,6 +12,8 @@ mod nextdns;
 #[allow(dead_code)]
 mod onchain;
 #[allow(dead_code)]
+mod sitegen;
+#[allow(dead_code)]
 mod watcher;
 
 use anyhow::{bail, Context, Result};
@@ -44,6 +46,11 @@ fn run(args: &[String]) -> Result<ExitCode> {
     let config = config::Config::load(Path::new(config_path))?;
     if command == "check-nextdns" {
         return check_nextdns(&config);
+    }
+    if command == "gen" {
+        sitegen::generate(&config, &config.site_dir)?;
+        println!("site written to {}", config.site_dir.display());
+        return Ok(ExitCode::SUCCESS);
     }
     bail!("command `{command}` is not implemented yet")
 }

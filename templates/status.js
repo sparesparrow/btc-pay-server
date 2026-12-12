@@ -1,0 +1,45 @@
+(function () {
+  "use strict";
+  var copy = document.getElementById("copy");
+  if (copy) {
+    copy.addEventListener("click", function (event) {
+      event.preventDefault();
+      var text = copy.getAttribute("data-copy") || "";
+      var done = function () {
+        var old = copy.textContent;
+        copy.textContent = "Zkopírováno";
+        setTimeout(function () { copy.textContent = old; }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () {});
+      }
+    });
+  }
+
+  var box = document.getElementById("status");
+  var url = box && box.getAttribute("data-url");
+  if (!box || !url) { return; }
+  var locked = document.getElementById("locked");
+
+  function hide() { box.hidden = true; }
+  function show(open, until) {
+    box.hidden = false;
+    box.className = open ? "open" : "closed";
+    if (open && until) {
+      var d = new Date(until);
+      var hh = ("0" + d.getHours()).slice(-2), mm = ("0" + d.getMinutes()).slice(-2);
+      box.textContent = "Otevřeno do " + hh + ":" + mm;
+    } else {
+      box.textContent = open ? "Otevřeno" : "Zavřeno";
+    }
+    if (locked) { locked.hidden = open; }
+  }
+  function poll() {
+    fetch(url, { cache: "no-store" })
+      .then(function (r) { if (!r.ok) { throw new Error("status"); } return r.json(); })
+      .then(function (s) { show(!!s.open, s.open_until); })
+      .catch(hide);
+  }
+  poll();
+  setInterval(poll, 15000);
+})();
