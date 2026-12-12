@@ -113,7 +113,12 @@ async fn client_info(state: web::Data<State>, slug: web::Path<String>) -> HttpRe
 
 async fn site(req: HttpRequest, state: web::Data<State>) -> HttpResponse {
     let root = &state.cfg.site_dir;
-    let host = req.headers().get(HOST).and_then(|h| h.to_str().ok());
+    // HTTP/2 sends `:authority` instead of `Host`; the URI carries it then.
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
     if let Some(client) = host.and_then(|host| state.cfg.client_for_host(host)) {
         // Never cached, never conditional: after payment the same address must show the
         // real site, so no ETag, Last-Modified or Range is honoured or issued.
@@ -275,6 +280,18 @@ mod tests {
         assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-B"));
         // Other methods as well: the browser may POST to the blocked site.
         let (status, _, body) = fetch!(rig, TestRequest::post().uri("/x").insert_header((header::HOST, "alfa.example")));
+        assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"));
+    }
+
+    #[actix_web::test]
+    async fn h2_request_without_host_routes_by_authority() {
+        let rig = rig();
+        let (status, _, body) = fetch!(
+            rig,
+            TestRequest::default()
+                .version(actix_web::http::Version::HTTP_2)
+                .uri("https://alfa.example/x")
+        );
         assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"));
     }
 
