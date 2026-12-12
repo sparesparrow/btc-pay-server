@@ -17,13 +17,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      PAGES_TOML: ${{ secrets.PAYGATE_PAGES_TOML }}
     outputs:
       deploy: ${{ steps.config.outputs.deploy }}
     steps:
     - id: config
       name: Check the configuration secret
+      env:
+        PAGES_TOML: ${{ secrets.PAYGATE_PAGES_TOML }}
       run: |
         # Without the secret nothing is published: the example site must never go live.
         if [ -z "$PAGES_TOML" ]; then
@@ -40,6 +40,8 @@ jobs:
       run: cargo build --release --locked
     - if: steps.config.outputs.deploy == 'true'
       name: Generate the site
+      env:
+        PAGES_TOML: ${{ secrets.PAYGATE_PAGES_TOML }}
       run: |
         # Public addresses only.
         printf '%s\n' "$PAGES_TOML" > pages.toml

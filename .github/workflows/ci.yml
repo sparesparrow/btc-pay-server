@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,5 +20,30 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy
-    - run: cargo test
-    - run: cargo clippy --all-targets -- -D warnings
+    - run: cargo test --locked
+    - run: cargo clippy --all-targets --locked -- -D warnings
+
+  nextdns-watch:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - run: python3 -m unittest discover -s deploy/nextdns-watch
+
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
+    # Outside the repository: no node_modules or lock file in the tree.
+    - name: Install playwright-core and Chromium
+      run: |
+        mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
+        PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm i playwright-core
+        npx playwright-core install --with-deps chromium
+        # The test starts /usr/bin/chromium; point it at the downloaded build.
+        CHROMIUM=$(node -e "console.log(require('playwright-core').chromium.executablePath())")
+        sudo ln -sf "$CHROMIUM" /usr/bin/chromium
+    - name: Extension test
+      run: NODE_PATH="$RUNNER_TEMP/pw/node_modules" xvfb-run -a node tests/extension.spec.js
