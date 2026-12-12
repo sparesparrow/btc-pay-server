@@ -6,9 +6,9 @@ use actix_cors::Cors;
 use actix_files::NamedFile;
 use actix_web::body::MessageBody;
 use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
-use actix_web::http::header::{HeaderValue, CACHE_CONTROL, HOST};
+use actix_web::http::header::{CACHE_CONTROL, HOST};
 use actix_web::http::StatusCode;
-use actix_web::{web, App, Error, HttpRequest, HttpResponse};
+use actix_web::{web, App, Error, HttpRequest, HttpResponse, Responder};
 use chrono::{SecondsFormat, Utc};
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
@@ -112,24 +112,23 @@ async fn site(req: HttpRequest, state: web::Data<State>) -> HttpResponse {
     let root = &state.cfg.site_dir;
     let host = req.headers().get(HOST).and_then(|h| h.to_str().ok());
     if let Some(client) = host.and_then(|host| state.cfg.client_for_host(host)) {
-        // Never cached: after payment the same address must show the real site.
+        // Never cached, never conditional: after payment the same address must show the
+        // real site, so no ETag, Last-Modified or Range is honoured or issued.
         let page = root.join(&client.slug).join("index.html");
-        return match serve(&req, &page, StatusCode::OK).await {
-            Some(mut response) => {
-                response
-                    .headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                response
-            }
-            None => HttpResponse::ServiceUnavailable().body("site not generated"),
+        return match tokio::fs::read(&page).await {
+            Ok(bytes) => HttpResponse::Ok()
+                .content_type("text/html; charset=utf-8")
+                .insert_header((CACHE_CONTROL, "no-store"))
+                .body(bytes),
+            Err(_) => HttpResponse::ServiceUnavailable().body("site not generated"),
         };
     }
     if let Some(path) = safe_path(root, req.uri().path()) {
-        if let Some(response) = serve(&req, &path, StatusCode::OK).await {
+        if let Some(response) = serve(&req, &path, None).await {
             return response;
         }
     }
-    serve(&req, &root.join("404.html"), StatusCode::NOT_FOUND)
+    serve(&req, &root.join("404.html"), Some(StatusCode::NOT_FOUND))
         .await
         .unwrap_or_else(|| HttpResponse::NotFound().body("not found"))
 }
@@ -154,11 +153,14 @@ fn safe_path(root: &Path, request_path: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-async fn serve(req: &HttpRequest, path: &Path, status: StatusCode) -> Option<HttpResponse> {
+/// The file as `NamedFile` answers it (ETag, ranges, 304), with the status only changed
+/// where the file itself is served as an error page.
+async fn serve(req: &HttpRequest, path: &Path, status: Option<StatusCode>) -> Option<HttpResponse> {
     let file = NamedFile::open_async(path).await.ok()?;
-    let mut response = file.into_response(req);
-    *response.status_mut() = status;
-    Some(response)
+    Some(match status {
+        Some(status) => file.customize().with_status(status).respond_to(req).map_into_boxed_body(),
+        None => file.into_response(req),
+    })
 }
 
 #[cfg(test)]
@@ -375,6 +377,51 @@ mod tests {
         assert_eq!(json["domains"], serde_json::json!(["beta.example"]));
         let (status, _, _) = fetch!(rig, get("gate.example", "/api/client/slug-unknown00"));
         assert_eq!(status, 404);
+    }
+
+    #[actix_web::test]
+    async fn conditional_requests_never_yield_200_with_empty_body() {
+        let rig = rig();
+        // Static file and 404 page: the ETag they issue must not produce "200 + nothing".
+        for (host, path) in [("gate.example", "/style.css"), ("gate.example", "/nope")] {
+            let (_, headers, _) = fetch!(rig, get(host, path));
+            if let Some(etag) = headers.get(header::ETAG) {
+                let etag = etag.to_str().unwrap().to_string();
+                let (status, _, body) =
+                    fetch!(rig, get(host, path).insert_header((header::IF_NONE_MATCH, etag)));
+                assert!(
+                    !(status == 200 && body.is_empty()),
+                    "{path}: {status} with empty body"
+                );
+            }
+        }
+        // Gated host: validators from the client are ignored, the page always comes.
+        let future = "Wed, 01 Jan 2200 00:00:00 GMT";
+        let (status, headers, body) = fetch!(
+            rig,
+            get("alfa.example", "/").insert_header((header::IF_MODIFIED_SINCE, future))
+        );
+        assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"));
+        assert!(headers.get(header::ETAG).is_none() && headers.get(header::LAST_MODIFIED).is_none());
+        for etag in ["*", "\"anything\"", "W/\"1-2\""] {
+            let (status, _, body) = fetch!(
+                rig,
+                get("alfa.example", "/x").insert_header((header::IF_NONE_MATCH, etag))
+            );
+            assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"), "{etag}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn gated_host_ignores_range() {
+        let rig = rig();
+        let (status, headers, body) = fetch!(
+            rig,
+            get("alfa.example", "/").insert_header((header::RANGE, "bytes=0-1"))
+        );
+        assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"));
+        assert!(headers.get(header::CONTENT_RANGE).is_none());
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     }
 
     #[actix_web::test]
