@@ -808,6 +808,27 @@ mod tests {
         let text = format!("{error:#}");
         assert!(text.contains("bad.example") && text.contains("500"), "{text}");
         assert!(!text.contains("good.example"), "{text}");
+
+        // A 404 that is not "entry missing" (wrong profile or path) is a failure too, and
+        // the other domain is still handled.
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/bad.example"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/good.example"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = pausing(&["bad.example", "good.example"]);
+        let error = dns(&server).apply(&client, true, gate()).await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("bad.example") && text.contains("404"), "{text}");
+        assert!(!text.contains("good.example"), "{text}");
     }
 
     #[tokio::test]

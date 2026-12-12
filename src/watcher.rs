@@ -732,6 +732,78 @@ mod tests {
         assert_eq!(requests.iter().filter(|r| r.method.as_str() == "POST").count(), 2);
     }
 
+    /// A NextDNS that keeps its rewrites, as the real one does.
+    struct StatefulRewrites(Arc<Mutex<Vec<serde_json::Value>>>);
+
+    impl wiremock::Respond for StatefulRewrites {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let mut list = self.0.lock().unwrap();
+            match request.method.as_str() {
+                "GET" => ResponseTemplate::new(200).set_body_json(json!({"data": *list})),
+                "POST" => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let id = format!("rw{}", list.len() + 1);
+                    list.push(json!({"id": id, "name": body["name"], "type": "A", "content": body["content"]}));
+                    ResponseTemplate::new(200).set_body_json(json!({"data": {"id": id}}))
+                }
+                "DELETE" => {
+                    let id = request.url.path().rsplit('/').next().unwrap().to_string();
+                    list.retain(|r| r["id"] != id.as_str());
+                    ResponseTemplate::new(204)
+                }
+                other => panic!("unexpected {other}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rewrite_mode_payment_expiry_restart_roundtrip() {
+        let rig = Rig::new(vec![client(SLUG, ADDR, Mode::RewriteToGate, &["a.example"])]).await;
+        let state = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(wiremock::matchers::path_regex("^/profiles/abc123/rewrites"))
+            .respond_with(StatefulRewrites(state.clone()))
+            .mount(&rig.server)
+            .await;
+        let rewrites = || state.lock().unwrap().len();
+
+        // Never paid: closed on start, the domain is rewritten to the gate.
+        let (watcher, ledger) = rig.start();
+        let report = watcher.tick(at(0)).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(rewrites(), 1);
+        assert_eq!(state.lock().unwrap()[0]["content"], "192.168.1.10");
+
+        // Payment: the rewrite goes, the window is open.
+        rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
+        assert_eq!(watcher.tick(at(1)).await.opened, [SLUG]);
+        assert_eq!(rewrites(), 0);
+        assert!(window(&ledger).applied);
+
+        // A restart inside the window keeps it open.
+        let (watcher, ledger) = rig.start();
+        assert!(watcher.tick(at(2)).await.errors.is_empty());
+        assert_eq!(rewrites(), 0);
+
+        // Expiry: rewritten again, exactly once.
+        assert_eq!(watcher.tick(at(61)).await.closed, [SLUG]);
+        assert_eq!(rewrites(), 1);
+        assert_eq!(window(&ledger).open_until, None);
+
+        // A restart after the window finds the rewrite and adds nothing.
+        let (watcher, ledger) = rig.start();
+        assert!(watcher.tick(at(62)).await.errors.is_empty());
+        assert_eq!(rewrites(), 1);
+        assert_eq!(ledger.rewrites().unwrap().len(), 1);
+
+        let requests = rig.server.received_requests().await.unwrap();
+        let writes: Vec<&str> = requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .filter(|m| *m != "GET")
+            .collect();
+        assert_eq!(writes, ["POST", "DELETE", "POST"]);
+    }
+
     #[tokio::test]
     async fn closed_state_is_reasserted_periodically() {
         let rig = Rig::new(vec![paused()]).await;
