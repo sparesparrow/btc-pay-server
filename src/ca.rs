@@ -10,7 +10,7 @@ use rcgen::{
     ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints,
 };
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use time::{Duration, OffsetDateTime};
@@ -19,6 +19,8 @@ use time::{Duration, OffsetDateTime};
 pub const CERT_FILE: &str = "ca.crt";
 pub const INT_CERT_FILE: &str = "int.crt";
 pub const INT_KEY_FILE: &str = "int.key";
+/// Key file of the earlier single-level CA.
+const LEGACY_KEY_FILE: &str = "ca.key";
 const CA_COMMON_NAME: &str = "Paygate local CA";
 const INT_COMMON_NAME: &str = "Paygate local CA intermediate";
 const CA_VALID_DAYS: i64 = 730;
@@ -32,14 +34,19 @@ pub fn init(dir: &Path, domains: &[String]) -> Result<()> {
 pub fn init_with(dir: &Path, domains: &[String], force: bool) -> Result<()> {
     ensure!(!domains.is_empty(), "no client domains: the CA would sign nothing");
     let key_path = dir.join(INT_KEY_FILE);
-    if key_path.exists() {
+    let legacy_key = dir.join(LEGACY_KEY_FILE);
+    if key_path.exists() || legacy_key.exists() {
         ensure!(
             force,
             "{} already exists; use --force to replace it (ca.crt must then be installed again)",
-            key_path.display()
+            if key_path.exists() { key_path.display() } else { legacy_key.display() }
         );
     }
-    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))?;
 
     let dns = |d: &String| GeneralSubtree::DnsName(d.trim().trim_end_matches('.').to_lowercase());
     let constraints = || -> Result<NameConstraints> {
@@ -79,17 +86,48 @@ pub fn init_with(dir: &Path, domains: &[String], force: bool) -> Result<()> {
     let int = int_params.signed_by(&int_key, &root, &root_key)?;
     drop(root_key);
 
+    // Everything is written next to its final name first; nothing old is touched (or
+    // removed) before all new files are complete on disk.
+    let staged = [
+        (stage(&key_path, int_key.serialize_pem().as_bytes(), 0o600)?, key_path),
+        (stage(&dir.join(INT_CERT_FILE), int.pem().as_bytes(), 0o644)?, dir.join(INT_CERT_FILE)),
+        (stage(&export(dir), root.pem().as_bytes(), 0o644)?, export(dir)),
+    ];
+    for (tmp, target) in &staged {
+        std::fs::rename(tmp, target)
+            .with_context(|| format!("cannot replace {}", target.display()))?;
+    }
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    // The single-level layout kept its key in ca.key; that CA is gone now.
+    match std::fs::remove_file(&legacy_key) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot remove {}", legacy_key.display())),
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `<path>.tmp` (new file with `mode`, synced) and returns that name.
+fn stage(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    let tmp = PathBuf::from(name);
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot remove {}", tmp.display())),
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&key_path)
-        .with_context(|| format!("cannot create {}", key_path.display()))?;
-    file.write_all(int_key.serialize_pem().as_bytes())?;
-    std::fs::write(dir.join(INT_CERT_FILE), int.pem())?;
-    std::fs::write(dir.join(CERT_FILE), root.pem())?;
-    Ok(())
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .with_context(|| format!("cannot create {}", tmp.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(tmp)
 }
 
 fn ca_params(common_name: &str, path_len: u8) -> CertificateParams {
@@ -273,12 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn intermediate_key_file_mode_600() {
+    fn intermediate_key_file_mode_600_and_new_directory_mode_700() {
         let base = tempfile::tempdir().unwrap();
         let dir = base.path().join("tls");
         init(&dir, &domains()).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.join(INT_KEY_FILE)), 0o600);
+        assert_eq!(mode(&dir), 0o700);
     }
 
     #[test]
@@ -297,6 +336,33 @@ mod tests {
             .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn legacy_ca_key_blocks_init_and_is_removed_only_after_force_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ca.key"), "old").unwrap();
+        assert!(init(dir.path(), &domains()).unwrap_err().to_string().contains("--force"));
+        assert!(!dir.path().join(INT_KEY_FILE).exists());
+        init_with(dir.path(), &domains(), true).unwrap();
+        assert!(!dir.path().join("ca.key").exists());
+        assert!(dir.path().join(INT_KEY_FILE).exists());
+    }
+
+    #[test]
+    fn stale_tmp_files_do_not_block_init_and_old_files_survive_until_the_swap() {
+        let (dir, _, _) = make();
+        let old_key = std::fs::read(dir.path().join(INT_KEY_FILE)).unwrap();
+        // A crashed earlier run left temporary files (one of them with a wide mode).
+        std::fs::write(dir.path().join("int.key.tmp"), "junk").unwrap();
+        std::fs::write(dir.path().join("ca.crt.tmp"), "junk").unwrap();
+        init_with(dir.path(), &domains(), true).unwrap();
+        let new_key = std::fs::read_to_string(dir.path().join(INT_KEY_FILE)).unwrap();
+        assert!(new_key.contains("PRIVATE KEY") && new_key.as_bytes() != old_key.as_slice());
+        assert!(!dir.path().join("int.key.tmp").exists() && !dir.path().join("ca.crt.tmp").exists());
+        // A failure before the swap (no domain) leaves the old files alone.
+        assert!(init_with(dir.path(), &[], true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(INT_KEY_FILE)).unwrap(), new_key);
     }
 
     #[test]
