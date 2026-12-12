@@ -40,6 +40,11 @@ impl Watcher {
         ledger: Arc<Ledger>,
         nextdns: Arc<NextDns>,
     ) -> Watcher {
+        // A dry run, or a crash during an apply, may have left `applied` set
+        // while NextDNS differs; applying again is idempotent.
+        if let Err(e) = ledger.reset_applied() {
+            warn!("cannot reset applied flags: {e:#}");
+        }
         Watcher {
             cfg,
             chain,
@@ -307,7 +312,7 @@ mod tests {
         /// A fresh process over the same database.
         fn start(&self) -> (Watcher, Arc<Ledger>) {
             let ledger = Arc::new(Ledger::open(&self.dir.path().join("paygate.db")).unwrap());
-            let nextdns = NextDns::new("test-key".into(), "abc123".into(), self.server.uri(), false);
+            let nextdns = NextDns::new("test-key".into(), "abc123".into(), self.server.uri(), self.cfg.nextdns.dry_run);
             let watcher = Watcher::new(
                 Arc::new(self.cfg.clone()),
                 self.chain.clone(),
@@ -417,13 +422,34 @@ mod tests {
         let report = watcher.tick(at(30)).await;
         assert!(report.credited.is_empty() && report.closed.is_empty());
         assert_eq!(window(&ledger).open_until, Some(at(60)));
-        assert_eq!(rig.patches().await, [change("a.example", ALLOW)]);
-
-        assert_eq!(watcher.tick(at(61)).await.closed, [SLUG]);
+        // `applied` is not trusted across a restart: NextDNS is told again.
         assert_eq!(
             rig.patches().await,
-            [change("a.example", ALLOW), change("a.example", BLOCK)]
+            [change("a.example", ALLOW), change("a.example", ALLOW)]
         );
+
+        assert_eq!(watcher.tick(at(61)).await.closed, [SLUG]);
+        assert_eq!(rig.patches().await.last(), Some(&change("a.example", BLOCK)));
+    }
+
+    #[tokio::test]
+    async fn dry_run_then_real_restart_applies_open_window() {
+        let mut rig = Rig::new(vec![paused()]).await;
+        rig.accept_all().await;
+        rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
+        rig.cfg.nextdns.dry_run = true;
+        {
+            let (watcher, ledger) = rig.start();
+            watcher.tick(at(0)).await;
+            assert!(window(&ledger).applied);
+        }
+        assert!(rig.patches().await.is_empty());
+
+        rig.cfg.nextdns.dry_run = false;
+        let (watcher, _ledger) = rig.start();
+        let report = watcher.tick(at(1)).await;
+        assert_eq!(report.opened, [SLUG]);
+        assert_eq!(rig.patches().await, [change("a.example", ALLOW)]);
     }
 
     #[tokio::test]

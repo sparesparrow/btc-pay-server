@@ -163,6 +163,12 @@ impl Ledger {
         Ok(())
     }
 
+    /// Forgets what is known about NextDNS: every window is applied again.
+    pub fn reset_applied(&self) -> Result<()> {
+        self.conn().execute("UPDATE windows SET applied = 0", [])?;
+        Ok(())
+    }
+
     /// Forgets a window that has ended; `false` if there is none or it still runs.
     pub fn close_if_expired(&self, slug: &str, now: DateTime<Utc>) -> Result<bool> {
         // A NULL `open_until` never compares as expired.
@@ -336,5 +342,15 @@ mod tests {
         // Nothing half-written.
         let end = ledger.record_payment(SLUG, &tx("t1", &[]), 60, at(0)).unwrap();
         assert_eq!(end, Some(at(60)));
+    }
+
+    #[test]
+    fn reset_applied_clears_all_flags() {
+        let (_dir, ledger) = ledger();
+        ledger.record_payment(SLUG, &tx("t1", &[]), 60, at(0)).unwrap();
+        ledger.set_applied(SLUG, true).unwrap();
+        ledger.reset_applied().unwrap();
+        assert!(!ledger.windows().unwrap()[0].applied);
+        assert_eq!(open_until(&ledger, SLUG), Some(at(60)));
     }
 }
