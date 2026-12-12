@@ -83,6 +83,7 @@ async fn status(state: web::Data<State>, slug: web::Path<String>) -> HttpRespons
             json!({
                 "open": status.open,
                 "open_until": status.open_until.map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                "applied": status.applied,
             }),
         ),
         Err(e) => {
@@ -360,7 +361,7 @@ mod tests {
         let (status, _, body) = fetch!(rig, get("gate.example", "/api/status/slug-aaaaaaaa"));
         assert_eq!(status, 200);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json, serde_json::json!({"open": false, "open_until": null}));
+        assert_eq!(json, serde_json::json!({"open": false, "open_until": null, "applied": false}));
 
         let now = Utc::now();
         let payment = Incoming { txid: "t1".into(), sats: 1000, confirmations: 0, spends: vec![] };
@@ -368,6 +369,12 @@ mod tests {
         let (_, headers, body) = fetch!(rig, get("gate.example", "/api/status/slug-aaaaaaaa"));
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["open"], true);
+        // Paid, but NextDNS is not changed yet.
+        assert_eq!(json["applied"], false);
+        rig.ledger.set_applied("slug-aaaaaaaa", true).unwrap();
+        let (_, _, body) = fetch!(rig, get("gate.example", "/api/status/slug-aaaaaaaa"));
+        let applied: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(applied["applied"], true);
         let stated = chrono::DateTime::parse_from_rfc3339(json["open_until"].as_str().unwrap()).unwrap();
         assert_eq!(stated.timestamp(), until.timestamp());
         assert!(until > now + Duration::minutes(59));

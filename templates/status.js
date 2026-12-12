@@ -22,10 +22,13 @@
   var locked = document.getElementById("locked");
 
   function hide() { box.hidden = true; }
-  function show(open, until) {
+  function show(open, until, applied) {
     box.hidden = false;
     box.className = open ? "open" : "closed";
-    if (open && until) {
+    if (open && applied === false) {
+      // Paid and seen, but NextDNS does not match yet (the watcher retries).
+      box.textContent = "Platba přijata, čeká na NextDNS";
+    } else if (open && until) {
       var d = new Date(until);
       var hh = ("0" + d.getHours()).slice(-2), mm = ("0" + d.getMinutes()).slice(-2);
       box.textContent = "Otevřeno do " + hh + ":" + mm;
@@ -37,7 +40,7 @@
   function poll() {
     fetch(url, { cache: "no-store" })
       .then(function (r) { if (!r.ok) { throw new Error("status"); } return r.json(); })
-      .then(function (s) { show(!!s.open, s.open_until); })
+      .then(function (s) { show(!!s.open, s.open_until, s.applied); })
       .catch(hide);
   }
   poll();

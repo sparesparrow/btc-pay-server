@@ -362,6 +362,14 @@ mod tests {
     }
 
     #[test]
+    fn page_explains_a_payment_that_nextdns_has_not_applied() {
+        let (_dir, out) = built(&two());
+        let page = read(&out, "slug-aaaaaaaa/index.html");
+        assert!(page.contains("Platba přijata, čeká na NextDNS"));
+        assert!(page.contains("s.applied"));
+    }
+
+    #[test]
     fn index_lists_no_clients() {
         let (_dir, out) = built(&two());
         for file in ["index.html", "404.html", "style.css", "status.js"] {
