@@ -25,6 +25,9 @@ Zavřená doména se v NextDNS přepíše (rewrite) na `nextdns.gate_ip`. Prohl�
 
 - Brána musí poslouchat na portu 80 pod `gate_ip` (`serve` zkusí i `0.0.0.0:80`, neúspěch jen varuje) a `gate_ip` musí být z klientova zařízení dosažitelná (LAN, Tailscale, nebo veřejná IP VPS).
 - HTTPS na zablokované doméně prohlížeč odmítne bez důvěryhodného certifikátu, viz varianty v `docs/`. Stránka na `http://` funguje hned.
+- Upozornění pro veřejnou bránu (VPS): kdokoli, kdo pošle hlavičku `Host` s doménou klienta (stačí `curl -H 'Host: ...'`), dostane stránku klienta, tedy adresu a seznam jeho domén (`/api/client/{slug}` zná jen toho, kdo zná slug). Tajemstvím je jen to, kdo kterou doménu platí; nedávej do konfigurace domény, jejichž existenci nechceš prozradit.
+- Klient odstraněný z konfigurace zůstává v NextDNS tak, jak byl (rewrite nebo záznam na denylistu se sám nemaže); smaž ho tam ručně. `paygate gen` jeho stránku ze `site_dir` odstraní.
+- Esplora (mempool.space) se dotazuje na klienty postupně, jednoho po druhém v každém kole; při mnoha klientech nebo krátkém `chain.poll_seconds` hrozí limit počtu dotazů, zvyš interval nebo nastav vlastní `chain.esplora_url`.
 - Nasazení: `deploy/paygate.service` (systemd, běží pod dočasným uživatelem, port 80 přes `CAP_NET_BIND_SERVICE`). Konfiguraci unit načítá přes `LoadCredential=` z `/etc/paygate/paygate.toml` (`chmod 600`, root), klíč NextDNS jen z `/etc/paygate.env` (`chmod 600`).
 
 ```
