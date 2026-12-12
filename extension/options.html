@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Paygate – nastavení</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin-top: 1rem; font-weight: 600; }
+  input, textarea { width: 100%; box-sizing: border-box; padding: .4rem; font: inherit; }
+  button { margin: 1rem .5rem 0 0; padding: .4rem .9rem; font: inherit; }
+  #msg { margin-top: 1rem; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<h1>Paygate</h1>
+<label for="statusBase">Adresa brány</label>
+<input id="statusBase" type="url" placeholder="http://192.168.1.10">
+<label for="slug">Slug klienta</label>
+<input id="slug" type="text" autocomplete="off">
+<button id="load" type="button">Načíst domény</button>
+<label for="domains">Domény (jedna na řádek)</label>
+<textarea id="domains" rows="5"></textarea>
+<label for="page_url">Adresa stránky brány</label>
+<input id="page_url" type="url">
+<button id="save" type="button">Uložit</button>
+<p id="msg" role="status"></p>
+<script src="options.js"></script>
+</body>
+</html>
