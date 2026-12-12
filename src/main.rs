@@ -449,7 +449,7 @@ mod tests {
         let (d, missing) = (dir.path().to_str().unwrap(), "/nonexistent/paygate.toml");
         for action in ["export", "fingerprint"] {
             let args = strings(&[action, "--dir", d, "--config", missing]);
-            ca_command(&args).unwrap_or_else(|e| panic!("{action}: {e:#}"));
+            let _ = ca_command(&args).unwrap_or_else(|e| panic!("{action}: {e:#}"));
         }
         // init needs the client domains, and so does a missing --dir.
         assert!(ca_command(&strings(&["init", "--dir", d, "--config", missing])).is_err());

@@ -203,7 +203,9 @@ mod tests {
         (dir, root, int)
     }
 
-    fn nc(cert: &X509Certificate) -> (bool, Vec<String>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<String>) {
+    type Nc = (bool, Vec<String>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<String>);
+
+    fn nc(cert: &X509Certificate) -> Nc {
         let ext = cert
             .extensions()
             .iter()
