@@ -41,7 +41,7 @@ V `paygate.toml` nastav `db_path = "/var/lib/paygate/paygate.db"` a `site_dir = 
 
 Doména leží v NextDNS na denylistu; zavřeno = položka je aktivní, otevřeno = pozastavená (`active: false`). Chybějící položku si watcher při zavírání vytvoří. Stránku s adresou hostuje GitHub Pages nebo Vercel a klient na ni dostane odkaz (`page_url` v `GET /api/client/{slug}`). Server s watcherem je i tady potřeba, ale nemusí být veřejný.
 
-- Pages: workflow `.github/workflows/pages.yml` při pushi na `main` spustí `paygate gen` s konfigurací ze secretu `PAYGATE_PAGES_TOML` (bez něj z `paygate.example.toml`) a nasadí `site/`.
+- Pages: workflow `.github/workflows/pages.yml` při pushi na `main` spustí `paygate gen` s konfigurací ze secretu `PAYGATE_PAGES_TOML` (bez něj se nic nenasadí, jen oznámení v logu) a nasadí `site/`.
 - Vercel: `vercel.json` ukazuje na `site/`; adresář se necommituje (`.gitignore`), vygeneruj ho `paygate gen` a nasaď.
 - `public_status_url` v konfiguraci určuje, odkud stránka čte stav okna (`/api/status/{slug}`); bez něj stav nezobrazuje. Origin stránky musí být v `allowed_origins`.
 

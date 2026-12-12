@@ -7,42 +7,60 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
+# Actions are pinned by tag: commit SHAs could not be verified offline when this file was
+# written. Pin them (e.g. with `pin-github-action`) before relying on this workflow.
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      PAGES_TOML: ${{ secrets.PAYGATE_PAGES_TOML }}
+    outputs:
+      deploy: ${{ steps.config.outputs.deploy }}
     steps:
-    - uses: actions/checkout@v4
-    - uses: dtolnay/rust-toolchain@stable
-    - run: cargo build --release
-    - name: Generate the site
-      env:
-        PAGES_TOML: ${{ secrets.PAYGATE_PAGES_TOML }}
+    - id: config
+      name: Check the configuration secret
       run: |
-        # Public addresses only. Without the secret the example config is used.
-        if [ -n "$PAGES_TOML" ]; then
-          printf '%s\n' "$PAGES_TOML" > pages.toml
+        # Without the secret nothing is published: the example site must never go live.
+        if [ -z "$PAGES_TOML" ]; then
+          echo "::notice::PAYGATE_PAGES_TOML is empty, nothing is deployed"
+          echo "deploy=false" >> "$GITHUB_OUTPUT"
         else
-          cp paygate.example.toml pages.toml
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
         fi
+    - if: steps.config.outputs.deploy == 'true'
+      uses: actions/checkout@v4
+    - if: steps.config.outputs.deploy == 'true'
+      uses: dtolnay/rust-toolchain@stable
+    - if: steps.config.outputs.deploy == 'true'
+      run: cargo build --release --locked
+    - if: steps.config.outputs.deploy == 'true'
+      name: Generate the site
+      run: |
+        # Public addresses only.
+        printf '%s\n' "$PAGES_TOML" > pages.toml
         # The artifact is always taken from ./site.
         { echo 'site_dir = "site"'; grep -v '^site_dir' pages.toml; } > pages.final.toml
         ./target/release/paygate gen --config pages.final.toml
         rm -f pages.toml pages.final.toml
-    - uses: actions/configure-pages@v5
-    - uses: actions/upload-pages-artifact@v3
+    - if: steps.config.outputs.deploy == 'true'
+      uses: actions/configure-pages@v5
+    - if: steps.config.outputs.deploy == 'true'
+      uses: actions/upload-pages-artifact@v3
       with:
         path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.deploy == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
