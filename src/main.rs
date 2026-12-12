@@ -98,7 +98,7 @@ fn ca_command(args: &[String]) -> Result<ExitCode> {
             } else {
                 ca::init(&dir, &domains)?;
             }
-            println!("CA written to {} (ca.key stays on this machine)", dir.display());
+            println!("CA written to {} (int.key stays on this machine; the root key was never written)", dir.display());
             println!("SHA-256 {}", ca::fingerprint(&dir)?);
             println!("Install {} on the devices, compare the fingerprint there.", ca::export(&dir).display());
         }

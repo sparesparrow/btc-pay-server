@@ -1,4 +1,8 @@
-//! A local CA that can only vouch for the clients' domains (X.509 Name Constraints).
+//! A local two-level CA that can only vouch for the clients' domains (X.509 Name Constraints).
+//!
+//! `init` generates a root key in memory only, signs an intermediate CA with it and drops the
+//! root key. On disk stay `ca.crt` (the root, installed on the devices), `int.crt` and
+//! `int.key`; the gate signs leaves with `int.key`.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rcgen::{
@@ -11,68 +15,91 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use time::{Duration, OffsetDateTime};
 
-pub const KEY_FILE: &str = "ca.key";
+/// The root certificate (public; installed on the devices).
 pub const CERT_FILE: &str = "ca.crt";
+pub const INT_CERT_FILE: &str = "int.crt";
+pub const INT_KEY_FILE: &str = "int.key";
 const CA_COMMON_NAME: &str = "Paygate local CA";
+const INT_COMMON_NAME: &str = "Paygate local CA intermediate";
 const CA_VALID_DAYS: i64 = 730;
 
-/// Creates `ca.key` (mode 600) and `ca.crt`; refuses to replace an existing key.
+/// Creates the CA files; refuses to replace an existing key.
 pub fn init(dir: &Path, domains: &[String]) -> Result<()> {
     init_with(dir, domains, false)
 }
 
-/// Like [`init`]; `force` replaces an existing key and certificate.
+/// Like [`init`]; `force` replaces an existing key and certificates.
 pub fn init_with(dir: &Path, domains: &[String], force: bool) -> Result<()> {
     ensure!(!domains.is_empty(), "no client domains: the CA would sign nothing");
-    let key_path = dir.join(KEY_FILE);
+    let key_path = dir.join(INT_KEY_FILE);
     if key_path.exists() {
         ensure!(
             force,
             "{} already exists; use --force to replace it (ca.crt must then be installed again)",
             key_path.display()
         );
-        std::fs::remove_file(&key_path)?;
     }
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
 
-    let mut params = issuer_params();
     let dns = |d: &String| GeneralSubtree::DnsName(d.trim().trim_end_matches('.').to_lowercase());
-    params.name_constraints = Some(NameConstraints {
-        permitted_subtrees: domains.iter().map(dns).collect(),
-        // No certificate for an IP address, whatever the DNS constraints say.
-        excluded_subtrees: vec![
-            GeneralSubtree::IpAddress(CidrSubnet::from_str("0.0.0.0/0").map_err(|()| anyhow!("cidr"))?),
-            GeneralSubtree::IpAddress(CidrSubnet::from_str("::/0").map_err(|()| anyhow!("cidr"))?),
-        ],
-    });
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let constraints = || -> Result<NameConstraints> {
+        Ok(NameConstraints {
+            permitted_subtrees: domains.iter().map(dns).collect(),
+            // No certificate for an IP address, whatever the DNS constraints say.
+            excluded_subtrees: vec![
+                GeneralSubtree::IpAddress(CidrSubnet::from_str("0.0.0.0/0").map_err(|()| anyhow!("cidr"))?),
+                GeneralSubtree::IpAddress(CidrSubnet::from_str("::/0").map_err(|()| anyhow!("cidr"))?),
+            ],
+        })
+    };
     let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::days(1);
-    params.not_after = now + Duration::days(CA_VALID_DAYS);
+    let validity = |params: &mut CertificateParams| {
+        params.not_before = now - Duration::days(1);
+        params.not_after = now + Duration::days(CA_VALID_DAYS);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    };
 
-    let key = KeyPair::generate()?;
-    let cert = params.self_signed(&key)?;
+    // The root key exists only in this function.
+    let mut root_params = ca_params(CA_COMMON_NAME, 1);
+    root_params.name_constraints = Some(constraints()?);
+    validity(&mut root_params);
+    let root_key = KeyPair::generate()?;
+    let root = root_params.self_signed(&root_key)?;
+
+    let mut int_params = intermediate_params();
+    int_params.name_constraints = Some(constraints()?);
+    validity(&mut int_params);
+    let int_key = KeyPair::generate()?;
+    let int = int_params.signed_by(&int_key, &root, &root_key)?;
+    drop(root_key);
 
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create(true)
+        .truncate(true)
         .mode(0o600)
         .open(&key_path)
         .with_context(|| format!("cannot create {}", key_path.display()))?;
-    file.write_all(key.serialize_pem().as_bytes())?;
-    std::fs::write(dir.join(CERT_FILE), cert.pem())?;
+    file.write_all(int_key.serialize_pem().as_bytes())?;
+    std::fs::write(dir.join(INT_CERT_FILE), int.pem())?;
+    std::fs::write(dir.join(CERT_FILE), root.pem())?;
     Ok(())
 }
 
-/// What the issuer must look like to sign leaves (name, key usage); no constraints needed.
-pub(crate) fn issuer_params() -> CertificateParams {
+fn ca_params(common_name: &str, path_len: u8) -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut name = DistinguishedName::new();
-    name.push(DnType::CommonName, CA_COMMON_NAME);
+    name.push(DnType::CommonName, common_name);
     params.distinguished_name = name;
-    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(path_len));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params
+}
+
+/// What the intermediate must look like to sign leaves (name, key usage); no constraints
+/// needed, they are only read from the certificate on disk.
+pub(crate) fn intermediate_params() -> CertificateParams {
+    ca_params(INT_COMMON_NAME, 0)
 }
 
 /// The file to install in the browser or the system trust store.
@@ -80,10 +107,8 @@ pub fn export(dir: &Path) -> PathBuf {
     dir.join(CERT_FILE)
 }
 
-/// DER of `ca.crt`.
-pub(crate) fn read_cert_der(dir: &Path) -> Result<Vec<u8>> {
-    let path = export(dir);
-    let pem = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+fn read_der(path: &Path) -> Result<Vec<u8>> {
+    let pem = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let first = rustls_pemfile::certs(&mut pem.as_slice()).next();
     match first {
         Some(Ok(der)) => Ok(der.to_vec()),
@@ -91,7 +116,17 @@ pub(crate) fn read_cert_der(dir: &Path) -> Result<Vec<u8>> {
     }
 }
 
-/// SHA-256 of the certificate as `AA:BB:...`.
+/// DER of `ca.crt` (the root).
+pub(crate) fn read_cert_der(dir: &Path) -> Result<Vec<u8>> {
+    read_der(&export(dir))
+}
+
+/// DER of `int.crt`.
+pub(crate) fn read_int_cert_der(dir: &Path) -> Result<Vec<u8>> {
+    read_der(&dir.join(INT_CERT_FILE))
+}
+
+/// SHA-256 of the root certificate as `AA:BB:...`.
 pub fn fingerprint(dir: &Path) -> Result<String> {
     let digest = ring::digest::digest(&ring::digest::SHA256, &read_cert_der(dir)?);
     let hex: Vec<String> = digest.as_ref().iter().map(|b| format!("{b:02X}")).collect();
@@ -109,19 +144,22 @@ mod tests {
         vec!["youtube.com".into(), "paygate-test.example".into()]
     }
 
-    fn make() -> (tempfile::TempDir, Vec<u8>) {
-        let dir = tempfile::tempdir().unwrap();
-        init(dir.path(), &domains()).unwrap();
-        let pem = std::fs::read(dir.path().join(CERT_FILE)).unwrap();
-        let der = rustls_pemfile::certs(&mut pem.as_slice())
-            .next()
-            .unwrap()
-            .unwrap()
-            .to_vec();
-        (dir, der)
+    fn der_of(path: std::path::PathBuf) -> Vec<u8> {
+        let pem = std::fs::read(path).unwrap();
+        let der = rustls_pemfile::certs(&mut pem.as_slice()).next().unwrap().unwrap().to_vec();
+        der
     }
 
-    fn nc(cert: &X509Certificate) -> (bool, Vec<String>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    /// The directory, the root (`ca.crt`) and the intermediate (`int.crt`) in DER.
+    fn make() -> (tempfile::TempDir, Vec<u8>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), &domains()).unwrap();
+        let root = der_of(dir.path().join(CERT_FILE));
+        let int = der_of(dir.path().join(INT_CERT_FILE));
+        (dir, root, int)
+    }
+
+    fn nc(cert: &X509Certificate) -> (bool, Vec<String>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<String>) {
         let ext = cert
             .extensions()
             .iter()
@@ -131,9 +169,11 @@ mod tests {
             unreachable!()
         };
         let mut dns = Vec::new();
+        let mut mail = Vec::new();
         for s in nc.permitted_subtrees.iter().flatten() {
             match &s.base {
                 GeneralName::DNSName(d) => dns.push(d.to_string()),
+                GeneralName::RFC822Name(m) => mail.push(m.to_string()),
                 other => panic!("unexpected permitted subtree {other:?}"),
             }
         }
@@ -146,85 +186,117 @@ mod tests {
                 other => panic!("unexpected excluded subtree {other:?}"),
             }
         }
-        (ext.critical, dns, v4, v6)
+        (ext.critical, dns, v4, v6, mail)
     }
 
     #[test]
     fn ca_has_critical_name_constraints_for_client_domains() {
-        let (_dir, der) = make();
-        let (_, cert) = X509Certificate::from_der(&der).unwrap();
-        let (critical, mut dns, _, _) = nc(&cert);
-        assert!(critical, "name constraints must be critical");
-        dns.sort();
-        assert_eq!(dns, ["paygate-test.example", "youtube.com"]);
+        let (_dir, root, int) = make();
+        for der in [&root, &int] {
+            let (_, cert) = X509Certificate::from_der(der).unwrap();
+            let (critical, mut dns, _, _, _) = nc(&cert);
+            assert!(critical, "name constraints must be critical");
+            dns.sort();
+            assert_eq!(dns, ["paygate-test.example", "youtube.com"]);
+        }
     }
 
     #[test]
     fn ca_excludes_all_ip_addresses() {
-        let (_dir, der) = make();
-        let (_, cert) = X509Certificate::from_der(&der).unwrap();
-        let (_, _, v4, v6) = nc(&cert);
-        assert_eq!(v4, [vec![0u8; 8]]);
-        assert_eq!(v6, [vec![0u8; 32]]);
+        let (_dir, root, int) = make();
+        for der in [&root, &int] {
+            let (_, cert) = X509Certificate::from_der(der).unwrap();
+            let (_, _, v4, v6, _) = nc(&cert);
+            assert_eq!(v4, [vec![0u8; 8]]);
+            assert_eq!(v6, [vec![0u8; 32]]);
+        }
     }
 
     #[test]
     fn ca_eku_is_server_auth_only() {
-        let (_dir, der) = make();
-        let (_, cert) = X509Certificate::from_der(&der).unwrap();
-        let eku = cert.extended_key_usage().unwrap().expect("EKU").value;
-        assert!(eku.server_auth);
-        assert!(!eku.any && !eku.client_auth && !eku.code_signing && !eku.email_protection);
-        assert!(!eku.time_stamping && !eku.ocsp_signing && eku.other.is_empty());
+        let (_dir, root, int) = make();
+        for der in [&root, &int] {
+            let (_, cert) = X509Certificate::from_der(der).unwrap();
+            let eku = cert.extended_key_usage().unwrap().expect("EKU").value;
+            assert!(eku.server_auth);
+            assert!(!eku.any && !eku.client_auth && !eku.code_signing && !eku.email_protection);
+            assert!(!eku.time_stamping && !eku.ocsp_signing && eku.other.is_empty());
+        }
     }
 
     #[test]
-    fn ca_is_ca_with_pathlen_zero_and_two_years() {
-        let (_dir, der) = make();
-        let (_, cert) = X509Certificate::from_der(&der).unwrap();
-        let bc = cert.basic_constraints().unwrap().expect("basicConstraints").value;
-        assert!(bc.ca);
-        assert_eq!(bc.path_len_constraint, Some(0));
-        let cn = cert.subject().iter_common_name().next().unwrap();
-        assert_eq!(cn.as_str().unwrap(), "Paygate local CA");
-        let days = (cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp()) / 86400;
-        assert!((729..=732).contains(&days), "validity {days} days");
+    fn root_has_pathlen_one_and_intermediate_pathlen_zero_for_two_years() {
+        let (_dir, root, int) = make();
+        for (der, pathlen, cn) in [
+            (&root, 1, "Paygate local CA"),
+            (&int, 0, "Paygate local CA intermediate"),
+        ] {
+            let (_, cert) = X509Certificate::from_der(der).unwrap();
+            let bc = cert.basic_constraints().unwrap().expect("basicConstraints").value;
+            assert!(bc.ca);
+            assert_eq!(bc.path_len_constraint, Some(pathlen));
+            assert_eq!(cert.subject().iter_common_name().next().unwrap().as_str().unwrap(), cn);
+            let days = (cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp()) / 86400;
+            assert!((729..=732).contains(&days), "validity {days} days");
+        }
     }
 
     #[test]
-    fn ca_key_file_mode_600() {
-        let (dir, _) = make();
-        let mode = std::fs::metadata(dir.path().join(KEY_FILE)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+    fn ca_root_key_is_never_written() {
+        let (dir, _, _) = make();
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["ca.crt", "int.crt", "int.key"]);
+        for name in &names {
+            let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(text.contains("PRIVATE KEY"), name == "int.key", "{name}");
+        }
     }
 
     #[test]
-    fn init_refuses_to_overwrite_key_without_force() {
-        let (dir, _) = make();
-        let before = std::fs::read(dir.path().join(KEY_FILE)).unwrap();
+    fn intermediate_key_file_mode_600() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("tls");
+        init(&dir, &domains()).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir.join(INT_KEY_FILE)), 0o600);
+    }
+
+    #[test]
+    fn init_refuses_to_overwrite_key_without_force_and_leaves_no_tmp_files() {
+        let (dir, _, _) = make();
+        let before = std::fs::read(dir.path().join(INT_KEY_FILE)).unwrap();
         let err = init(dir.path(), &domains()).unwrap_err().to_string();
         assert!(err.contains("--force"), "{err}");
-        assert_eq!(std::fs::read(dir.path().join(KEY_FILE)).unwrap(), before);
+        assert_eq!(std::fs::read(dir.path().join(INT_KEY_FILE)).unwrap(), before);
         init_with(dir.path(), &domains(), true).unwrap();
-        assert_ne!(std::fs::read(dir.path().join(KEY_FILE)).unwrap(), before);
-        let mode = std::fs::metadata(dir.path().join(KEY_FILE)).unwrap().permissions().mode();
+        assert_ne!(std::fs::read(dir.path().join(INT_KEY_FILE)).unwrap(), before);
+        let mode = std::fs::metadata(dir.path().join(INT_KEY_FILE)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]
     fn init_needs_at_least_one_domain() {
         let dir = tempfile::tempdir().unwrap();
         assert!(init(dir.path(), &[]).is_err());
-        assert!(!dir.path().join(KEY_FILE).exists());
+        assert!(!dir.path().join(INT_KEY_FILE).exists());
     }
 
     #[test]
-    fn fingerprint_is_sha256_in_colon_hex() {
-        let (dir, der) = make();
+    fn fingerprint_is_sha256_of_the_root_in_colon_hex() {
+        let (dir, root, _) = make();
         let fp = fingerprint(dir.path()).unwrap();
         assert_eq!(fp.len(), 32 * 3 - 1);
         assert!(fp.split(':').all(|b| b.len() == 2 && b.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))));
-        let digest = ring::digest::digest(&ring::digest::SHA256, &der);
+        let digest = ring::digest::digest(&ring::digest::SHA256, &root);
         let expected: Vec<String> = digest.as_ref().iter().map(|b| format!("{b:02X}")).collect();
         assert_eq!(fp, expected.join(":"));
         assert_eq!(export(dir.path()), dir.path().join("ca.crt"));

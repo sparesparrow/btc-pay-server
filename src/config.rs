@@ -17,7 +17,7 @@ pub struct Config {
     pub site_dir: PathBuf,
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
-    /// Directory with `ca.key` and `ca.crt` for https on port 443 (optional).
+    /// Directory with `ca.crt`, `int.crt` and `int.key` for https on port 443 (optional).
     #[serde(default = "default_tls_dir")]
     pub tls_dir: PathBuf,
     #[serde(default)]

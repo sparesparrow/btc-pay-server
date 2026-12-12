@@ -37,6 +37,8 @@ pub struct Resolver {
     domains: Vec<String>,
     issuer: rcgen::Certificate,
     key: KeyPair,
+    /// `int.crt`, sent after the leaf.
+    int_der: CertificateDer<'static>,
     cache: Mutex<HashMap<String, (Arc<CertifiedKey>, OffsetDateTime)>>,
 }
 
@@ -48,16 +50,29 @@ impl std::fmt::Debug for Resolver {
 
 impl Resolver {
     pub fn new(ca_dir: &Path, domains: Vec<String>) -> Result<Resolver> {
-        let key_path = ca_dir.join(ca::KEY_FILE);
+        let key_path = ca_dir.join(ca::INT_KEY_FILE);
         let pem = std::fs::read_to_string(&key_path)
             .with_context(|| format!("cannot read {}", key_path.display()))?;
-        let key = KeyPair::from_pem(&pem).context("ca.key is not a usable private key")?;
-        let der = ca::read_cert_der(ca_dir)?;
-        let (_, cert) = X509Certificate::from_der(&der)
+        let key = KeyPair::from_pem(&pem).context("int.key is not a usable private key")?;
+        let root_der = ca::read_cert_der(ca_dir)?;
+        let der = ca::read_int_cert_der(ca_dir)?;
+        let (_, root) = X509Certificate::from_der(&root_der)
             .map_err(|_| anyhow!("ca.crt is not a valid certificate"))?;
+        let (_, cert) = X509Certificate::from_der(&der)
+            .map_err(|_| anyhow!("int.crt is not a valid certificate"))?;
         ensure!(
             cert.public_key().subject_public_key.data.as_ref() == rcgen::PublicKeyData::der_bytes(&key),
-            "ca.key does not belong to ca.crt"
+            "int.key does not belong to int.crt"
+        );
+        // Same CA name is not enough (every root here is called alike): check the signature.
+        ensure!(
+            ring::signature::UnparsedPublicKey::new(
+                &ring::signature::ECDSA_P256_SHA256_ASN1,
+                root.public_key().subject_public_key.data.as_ref(),
+            )
+            .verify(cert.tbs_certificate.as_ref(), cert.signature_value.as_ref())
+            .is_ok(),
+            "int.crt was not issued by ca.crt (run paygate ca init --force)"
         );
 
         let permitted = permitted_dns(&cert);
@@ -71,8 +86,14 @@ impl Resolver {
             }
         }
         // Only the name and key usage of the issuer are used when signing a leaf.
-        let issuer = ca::issuer_params().self_signed(&key)?;
-        Ok(Resolver { domains, issuer, key, cache: Mutex::new(HashMap::new()) })
+        let issuer = ca::intermediate_params().self_signed(&key)?;
+        Ok(Resolver {
+            domains,
+            issuer,
+            key,
+            int_der: CertificateDer::from(der),
+            cache: Mutex::new(HashMap::new()),
+        })
     }
 
     /// The certificate for `sni`, or `None` when it is not a client domain or a subdomain.
@@ -121,7 +142,7 @@ impl Resolver {
         let signing_key = rustls::crypto::ring::sign::any_supported_type(
             &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
         )?;
-        let chain = vec![CertificateDer::from(cert.der().to_vec())];
+        let chain = vec![CertificateDer::from(cert.der().to_vec()), self.int_der.clone()];
         Ok((Arc::new(CertifiedKey::new(chain, signing_key)), expires))
     }
 }
@@ -156,11 +177,15 @@ pub fn server_config(resolver: Arc<Resolver>) -> Result<rustls::ServerConfig> {
 
 /// The https configuration, or `None` (with a warning) when port 443 should stay off.
 pub fn load_server_config(dir: &Path, domains: &[String]) -> Option<Arc<rustls::ServerConfig>> {
-    if !dir.join(ca::CERT_FILE).exists() || !dir.join(ca::KEY_FILE).exists() {
+    if !dir.join(ca::CERT_FILE).exists()
+        || !dir.join(ca::INT_CERT_FILE).exists()
+        || !dir.join(ca::INT_KEY_FILE).exists()
+    {
         warn!(
-            "no {} / {} in {}: https on port 443 is off (run `paygate ca init`)",
+            "no {} / {} / {} in {}: https on port 443 is off (run `paygate ca init`)",
             ca::CERT_FILE,
-            ca::KEY_FILE,
+            ca::INT_CERT_FILE,
+            ca::INT_KEY_FILE,
             dir.display()
         );
         return None;
@@ -199,14 +224,25 @@ mod tests {
         Arc::new(roots)
     }
 
+    /// Verifies the chain as a client would: `ca.crt` is the only root, the rest of the chain
+    /// the server sent are the intermediates.
     fn verify(dir: &Path, key: &CertifiedKey, name: &str) -> Result<(), rustls::Error> {
+        verify_chain(dir, &key.cert[0], &key.cert[1..], name)
+    }
+
+    fn verify_chain(
+        dir: &Path,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &str,
+    ) -> Result<(), rustls::Error> {
         let verifier = WebPkiServerVerifier::builder_with_provider(roots(dir), provider())
             .build()
             .unwrap();
         verifier
             .verify_server_cert(
-                &key.cert[0],
-                &[],
+                leaf,
+                intermediates,
                 &ServerName::try_from(name.to_string()).unwrap(),
                 &[],
                 UnixTime::now(),
@@ -221,6 +257,10 @@ mod tests {
             let key = resolver.certified_key(name).expect(name);
             verify(dir.path(), &key, name).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+        // The chain is leaf + intermediate, and the root alone does not vouch for the leaf.
+        let key = resolver.certified_key("youtube.com").unwrap();
+        assert_eq!(key.cert.len(), 2);
+        assert!(verify_chain(dir.path(), &key.cert[0], &[], "youtube.com").is_err());
         // A certificate for one name is not valid for another.
         let key = resolver.certified_key("youtube.com").unwrap();
         assert!(verify(dir.path(), &key, "www.youtube.com").is_err());
@@ -277,9 +317,16 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         ca::init(a.path(), &domains()).unwrap();
         ca::init(b.path(), &domains()).unwrap();
-        std::fs::copy(b.path().join("ca.key"), a.path().join("ca.key")).unwrap();
+        std::fs::copy(b.path().join("int.key"), a.path().join("int.key")).unwrap();
         let err = Resolver::new(a.path(), domains()).unwrap_err().to_string();
         assert!(err.contains("does not belong"), "{err}");
+        // An intermediate of another CA does not chain to this root.
+        let c = tempfile::tempdir().unwrap();
+        ca::init(c.path(), &domains()).unwrap();
+        std::fs::copy(b.path().join("int.key"), c.path().join("int.key")).unwrap();
+        std::fs::copy(b.path().join("int.crt"), c.path().join("int.crt")).unwrap();
+        let err = Resolver::new(c.path(), domains()).unwrap_err().to_string();
+        assert!(err.contains("not issued by ca.crt"), "{err}");
     }
 
     #[test]
