@@ -25,11 +25,11 @@ Zavřená doména se v NextDNS přepíše (rewrite) na `nextdns.gate_ip`. Prohl�
 
 - Brána musí poslouchat na portu 80 pod `gate_ip` (`serve` zkusí i `0.0.0.0:80`, neúspěch jen varuje) a `gate_ip` musí být z klientova zařízení dosažitelná (LAN, Tailscale, nebo veřejná IP VPS).
 - HTTPS na zablokované doméně prohlížeč odmítne bez důvěryhodného certifikátu, viz varianty v `docs/`. Stránka na `http://` funguje hned.
-- Nasazení: `deploy/paygate.service` (systemd, běží pod dočasným uživatelem, port 80 přes `CAP_NET_BIND_SERVICE`).
+- Nasazení: `deploy/paygate.service` (systemd, běží pod dočasným uživatelem, port 80 přes `CAP_NET_BIND_SERVICE`). Konfiguraci unit načítá přes `LoadCredential=` z `/etc/paygate/paygate.toml` (`chmod 600`, root), klíč NextDNS jen z `/etc/paygate.env` (`chmod 600`).
 
 ```
 sudo install -m 755 target/release/paygate /usr/local/bin/paygate
-sudo install -d /etc/paygate && sudo install -m 640 paygate.example.toml /etc/paygate/paygate.toml   # a upravit
+sudo install -d -m 700 /etc/paygate && sudo install -m 600 paygate.example.toml /etc/paygate/paygate.toml   # a upravit
 sudo install -m 600 deploy/paygate.env.example /etc/paygate.env                                       # a doplnit klíč
 sudo install -m 644 deploy/paygate.service /etc/systemd/system/paygate.service
 sudo systemctl daemon-reload && sudo systemctl enable --now paygate

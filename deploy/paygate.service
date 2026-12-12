@@ -4,10 +4,14 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# Install the binary to /usr/local/bin/paygate and the config to /etc/paygate/paygate.toml.
-# The key is read from /etc/paygate.env (chmod 600, root), never from paygate.toml.
+# Install the binary to /usr/local/bin/paygate and the config to /etc/paygate/paygate.toml
+# (chmod 600, root). systemd hands it to the unit read-only under $CREDENTIALS_DIRECTORY,
+# so the DynamicUser needs no access to /etc/paygate.
+LoadCredential=paygate.toml:/etc/paygate/paygate.toml
+# The NextDNS key is read from the environment only (the program has no key-file option):
+# /etc/paygate.env, chmod 600, root; systemd reads it before dropping privileges.
 EnvironmentFile=/etc/paygate.env
-ExecStart=/usr/local/bin/paygate serve --config /etc/paygate/paygate.toml
+ExecStart=/usr/local/bin/paygate serve --config ${CREDENTIALS_DIRECTORY}/paygate.toml
 Restart=always
 RestartSec=5
 DynamicUser=yes
