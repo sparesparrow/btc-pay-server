@@ -179,61 +179,100 @@ fn serve(config: config::Config) -> Result<ExitCode> {
     if key.is_none() && !config.nextdns.dry_run {
         bail!("NEXTDNS_API_KEY is not set (put it in the service environment, or set nextdns.dry_run)");
     }
-    sitegen::generate(&config, &config.site_dir)?;
+    actix_web::rt::System::new().block_on(async move {
+        let Started { watcher, server } = start(config, key, nextdns::BASE_URL).await?;
+        // A watcher that panics (or ends) must not leave a daemon that takes no payments:
+        // exit non-zero so that systemd restarts us and the start-up pass closes what is
+        // expired. Ordinary errors inside a tick are only logged by the watcher itself.
+        let watcher_ended = async {
+            match watcher.await {
+                Ok(()) => log::error!("watcher stopped unexpectedly"),
+                Err(e) => log::error!("watcher stopped: {e}"),
+            }
+        };
+        match server {
+            Some(server) => {
+                tokio::select! {
+                    result = server => result?,
+                    () = watcher_ended => {}
+                }
+            }
+            // The watcher does not depend on the HTTP side.
+            None => watcher_ended.await,
+        }
+        bail!("the watcher stopped")
+    })
+}
+
+/// What `serve` runs: the watcher always, the HTTP server when it could be bound.
+struct Started {
+    watcher: tokio::task::JoinHandle<()>,
+    server: Option<actix_web::dev::Server>,
+}
+
+/// Only the ledger is fatal. A site that cannot be written or a port that cannot be bound
+/// is logged: payments must still open windows and expired windows must still close.
+async fn start(config: config::Config, key: Option<String>, nextdns_url: &str) -> Result<Started> {
     let ledger = Arc::new(ledger::Ledger::open(&config.db_path)?);
+    if let Err(e) = sitegen::generate(&config, &config.site_dir) {
+        log::error!("cannot generate the site: {e:#}");
+    }
     let listen = config.listen.clone();
     let cfg = Arc::new(config);
     let all_domains: Vec<String> = cfg.clients.iter().flat_map(|c| c.domains.clone()).collect();
     let tls_config = tls::load_server_config(&cfg.tls_dir, &all_domains);
 
-    let dns = Arc::new(nextdns::NextDns::new(
-        key.unwrap_or_default(),
-        cfg.nextdns.profile.clone(),
-        nextdns::BASE_URL.into(),
-        cfg.nextdns.dry_run,
-    ).with_ledger(ledger.clone()));
+    let dns = Arc::new(
+        nextdns::NextDns::new(
+            key.unwrap_or_default(),
+            cfg.nextdns.profile.clone(),
+            nextdns_url.into(),
+            cfg.nextdns.dry_run,
+        )
+        .with_ledger(ledger.clone()),
+    );
     let chain = Arc::new(onchain::Esplora::new(&cfg.chain.esplora_url));
     let watcher = watcher::Watcher::new(cfg.clone(), chain, ledger.clone(), dns);
+    let watcher = actix_web::rt::spawn(watcher.run());
 
-    actix_web::rt::System::new().block_on(async move {
-        // A watcher that panics (or ends) must not leave a server that takes no payments:
-        // exit non-zero so that systemd restarts us and the start-up pass closes what is
-        // expired. Ordinary errors inside a tick are only logged by the watcher itself.
-        let task = actix_web::rt::spawn(watcher.run());
-        actix_web::rt::spawn(async move {
-            match task.await {
-                Ok(()) => log::error!("watcher stopped unexpectedly"),
-                Err(e) => log::error!("watcher stopped: {e}"),
-            }
-            std::process::exit(1);
-        });
-
-        let (app_ledger, app_cfg) = (ledger.clone(), cfg.clone());
-        let mut server =
-            HttpServer::new(move || http::app(app_ledger.clone(), app_cfg.clone()));
-        server = server
-            .bind(&listen)
-            .with_context(|| format!("cannot listen on {listen}"))?;
-        server = match extra_port_80(&listen) {
-            Some(listener) => server.listen(listener)?,
-            None => server,
-        };
-        if let Some(tls_config) = tls_config {
-            // A failed bind (no privilege, port taken) must not stop the http side.
-            match std::net::TcpListener::bind("0.0.0.0:443").and_then(prepare_listener) {
-                Ok(listener) => {
-                    server = server
-                        .listen_rustls_0_23(listener, (*tls_config).clone())
-                        .context("cannot serve https on 0.0.0.0:443")?;
-                    info!("https on 0.0.0.0:443");
-                }
-                Err(e) => warn!("not listening on 0.0.0.0:443 ({e}); https replacement page is off"),
-            }
+    let server = match build_server(&listen, ledger, cfg, tls_config) {
+        Ok(server) => Some(server),
+        Err(e) => {
+            log::error!("no http server: {e:#}; the watcher keeps running");
+            None
         }
-        info!("listening on {listen}");
-        server.run().await?;
-        Ok(ExitCode::SUCCESS)
-    })
+    };
+    Ok(Started { watcher, server })
+}
+
+fn build_server(
+    listen: &str,
+    ledger: Arc<ledger::Ledger>,
+    cfg: Arc<config::Config>,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+) -> Result<actix_web::dev::Server> {
+    let mut server = HttpServer::new(move || http::app(ledger.clone(), cfg.clone()));
+    server = server
+        .bind(listen)
+        .with_context(|| format!("cannot listen on {listen}"))?;
+    server = match extra_port_80(listen) {
+        Some(listener) => server.listen(listener)?,
+        None => server,
+    };
+    if let Some(tls_config) = tls_config {
+        // A failed bind (no privilege, port taken) must not stop the http side.
+        match std::net::TcpListener::bind("0.0.0.0:443").and_then(prepare_listener) {
+            Ok(listener) => {
+                server = server
+                    .listen_rustls_0_23(listener, (*tls_config).clone())
+                    .context("cannot serve https on 0.0.0.0:443")?;
+                info!("https on 0.0.0.0:443");
+            }
+            Err(e) => warn!("not listening on 0.0.0.0:443 ({e}); https replacement page is off"),
+        }
+    }
+    info!("listening on {listen}");
+    Ok(server.run())
 }
 
 /// A listener handed to actix must be non-blocking and have a readable address; any
@@ -303,6 +342,68 @@ mod tests {
         // A blocking listener would hang here; a non-blocking one reports WouldBlock.
         let err = listener.accept().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[actix_web::test]
+    async fn watcher_runs_when_listen_port_is_taken() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let esplora = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&esplora)
+            .await;
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "listen = \"{}\"\nsite_dir = \"{site}\"\ndb_path = \"{db}\"\ntls_dir = \"{tls}\"\n\
+             [chain]\nesplora_url = \"{}\"\n\
+             [nextdns]\ndry_run = true\ngate_ip = \"192.168.1.10\"\n\
+             [[clients]]\nslug = \"slug-aaaaaaaa\"\nlabel = \"Test\"\n\
+             address = \"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu\"\n\
+             domains = [\"a.example\"]\nprice_sats_per_hour = 1000\nmin_sats = 500\n",
+            taken.local_addr().unwrap(),
+            esplora.uri(),
+            site = dir.path().join("site").display(),
+            db = dir.path().join("paygate.db").display(),
+            tls = dir.path().join("ca").display(),
+        );
+        let path = dir.path().join("paygate.toml");
+        std::fs::write(&path, text).unwrap();
+        let config = config::Config::load(&path).unwrap();
+        let started = start(config, None, "http://127.0.0.1:1").await.unwrap();
+        assert!(started.server.is_none(), "the port is taken");
+        // The watcher polls the chain right away although there is no HTTP server.
+        for _ in 0..50 {
+            if !esplora.received_requests().await.unwrap().is_empty() {
+                started.watcher.abort();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the watcher never polled the chain");
+    }
+
+    #[actix_web::test]
+    async fn broken_site_dir_is_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "a file, not a directory").unwrap();
+        let text = format!(
+            "listen = \"127.0.0.1:0\"\nsite_dir = \"{}\"\ndb_path = \"{}\"\ntls_dir = \"{}\"\n\
+             [nextdns]\ndry_run = true\ngate_ip = \"192.168.1.10\"\n\
+             [[clients]]\nslug = \"slug-aaaaaaaa\"\nlabel = \"Test\"\n\
+             address = \"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu\"\n\
+             domains = [\"a.example\"]\nprice_sats_per_hour = 1000\nmin_sats = 500\n",
+            blocker.join("site").display(),
+            dir.path().join("paygate.db").display(),
+            dir.path().join("ca").display(),
+        );
+        let path = dir.path().join("paygate.toml");
+        std::fs::write(&path, text).unwrap();
+        let config = config::Config::load(&path).unwrap();
+        let started = start(config, None, "http://127.0.0.1:1").await.unwrap();
+        started.watcher.abort();
     }
 
     fn strings(args: &[&str]) -> Vec<String> {
