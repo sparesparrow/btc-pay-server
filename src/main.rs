@@ -261,18 +261,24 @@ fn build_server(
     };
     if let Some(tls_config) = tls_config {
         // A failed bind (no privilege, port taken) must not stop the http side.
-        match std::net::TcpListener::bind("0.0.0.0:443").and_then(prepare_listener) {
+        match bind_dual_stack(443).and_then(prepare_listener) {
             Ok(listener) => {
                 server = server
                     .listen_rustls_0_23(listener, (*tls_config).clone())
-                    .context("cannot serve https on 0.0.0.0:443")?;
-                info!("https on 0.0.0.0:443");
+                    .context("cannot serve https on port 443")?;
+                info!("https on port 443");
             }
-            Err(e) => warn!("not listening on 0.0.0.0:443 ({e}); https replacement page is off"),
+            Err(e) => warn!("not listening on port 443 ({e}); https replacement page is off"),
         }
     }
     info!("listening on {listen}");
     Ok(server.run())
+}
+
+/// `[::]:port`, which on Linux takes IPv4 as well unless `net.ipv6.bindv6only` is set;
+/// `0.0.0.0:port` when IPv6 is not available at all.
+fn bind_dual_stack(port: u16) -> std::io::Result<std::net::TcpListener> {
+    std::net::TcpListener::bind(("::", port)).or_else(|_| std::net::TcpListener::bind(("0.0.0.0", port)))
 }
 
 /// A listener handed to actix must be non-blocking and have a readable address; any
@@ -289,10 +295,10 @@ fn extra_port_80(listen: &str) -> Option<std::net::TcpListener> {
     if listen.parse::<std::net::SocketAddr>().is_ok_and(|a| a.port() == 80 && a.ip().is_unspecified()) {
         return None;
     }
-    match std::net::TcpListener::bind("0.0.0.0:80").and_then(prepare_listener) {
+    match bind_dual_stack(80).and_then(prepare_listener) {
         Ok(listener) => Some(listener),
         Err(e) => {
-            warn!("not listening on 0.0.0.0:80 ({e}); gate pages need port 80 on {listen}'s host");
+            warn!("not listening on port 80 ({e}); gate pages need port 80 on {listen}'s host");
             None
         }
     }
@@ -404,6 +410,20 @@ mod tests {
         let config = config::Config::load(&path).unwrap();
         let started = start(config, None, "http://127.0.0.1:1").await.unwrap();
         started.watcher.abort();
+    }
+
+    #[test]
+    fn binds_dual_stack_with_fallback() {
+        let listener = bind_dual_stack(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port != 0);
+        // IPv4 clients are always served, IPv6 ones when the listener is IPv6.
+        std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        if listener.local_addr().unwrap().is_ipv6() {
+            std::net::TcpStream::connect(("::1", port)).unwrap();
+        }
+        // A taken port is an error for the caller to report, not a panic.
+        assert!(bind_dual_stack(port).is_err());
     }
 
     fn strings(args: &[&str]) -> Vec<String> {
