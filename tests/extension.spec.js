@@ -11,7 +11,7 @@ const SLUG = 'testslug-aaaaaaaa';
 const DOMAIN = 'paygate-test.example';
 const EXT = path.resolve(__dirname, '..', 'extension');
 
-const mock = { open: false, down: false, requests: 0 };
+const mock = { open: false, until: null, down: false, requests: 0 };
 
 function startMock() {
   const server = http.createServer((req, res) => {
@@ -20,7 +20,7 @@ function startMock() {
       mock.requests += 1;
       if (mock.down) return res.destroy();
       res.setHeader('content-type', 'application/json');
-      return res.end(JSON.stringify({ open: mock.open, open_until: null }));
+      return res.end(JSON.stringify({ open: mock.open, open_until: mock.until }));
     }
     if (url.pathname === `/api/client/${SLUG}`) {
       res.setHeader('content-type', 'application/json');
@@ -98,11 +98,38 @@ async function main() {
     // open -> no redirect
     mock.down = false;
     mock.open = true;
+    mock.until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await poll();
     assert.equal((await rules()).length, 0);
     await page.goto(`http://${DOMAIN}:${port}/`);
     assert.equal(page.url(), `http://${DOMAIN}:${port}/`);
     assert.equal(await page.title(), 'REAL');
+
+    // gate down while the announced window still runs -> stays open
+    mock.down = true;
+    await poll();
+    assert.equal((await rules()).length, 0, 'open while the last announced window runs');
+
+    // gate down after that window ended -> closed rules
+    await worker.evaluate((past) => chrome.storage.local.set({ open_until: past }),
+      new Date(Date.now() - 1000).toISOString());
+    await poll();
+    assert.equal((await rules()).length, 1, 'closed once the announced window is over');
+    await page.goto(`https://${DOMAIN}/`).catch(() => {});
+    assert.equal(page.url(), `${base}/${SLUG}/`);
+
+    // gate down and nothing ever received -> closed rules, not open
+    mock.down = false;
+    mock.open = true;
+    await poll();
+    assert.equal((await rules()).length, 0);
+    await worker.evaluate(() => chrome.storage.local.remove(['open_until', 'lastOpen']));
+    mock.down = true;
+    await poll();
+    assert.equal((await rules()).length, 1, 'closed when no status was ever received');
+    mock.down = false;
+    await poll();
+    assert.equal((await rules()).length, 0);
 
     // the alarm itself is registered with a 30 s period
     const alarm = await worker.evaluate(() => chrome.alarms.get('paygate-poll'));

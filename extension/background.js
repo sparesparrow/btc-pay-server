@@ -32,25 +32,35 @@ async function applyRules(open, cfg) {
   });
 }
 
+// The gate cannot be asked: what was last announced decides. A window that has not
+// ended yet stays open; after its end, or when nothing was ever received, it is closed.
+async function gateUnavailable(cfg) {
+  const until = cfg.open_until ? Date.parse(cfg.open_until) : NaN;
+  if (Number.isFinite(until) && Date.now() < until) return;
+  await applyRules(false, cfg);
+}
+
 async function paygatePoll() {
-  const cfg = await api.storage.local.get(['statusBase', 'slug', 'domains', 'page_url']);
+  const cfg = await api.storage.local.get(['statusBase', 'slug', 'domains', 'page_url', 'open_until']);
   if (!cfg.statusBase || !cfg.slug) return;
   let open;
+  let openUntil = null;
   try {
     const base = cfg.statusBase.replace(/\/+$/, '');
     const res = await fetch(`${base}/api/status/${encodeURIComponent(cfg.slug)}`, {
       cache: 'no-store',
       signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return; // gate answered nonsense: keep the last state
+    if (!res.ok) return gateUnavailable(cfg); // gate answered nonsense
     const body = await res.json();
-    if (typeof body.open !== 'boolean') return;
+    if (typeof body.open !== 'boolean') return gateUnavailable(cfg);
     open = body.open;
+    openUntil = open && typeof body.open_until === 'string' ? body.open_until : null;
   } catch {
-    return; // gate unreachable: keep the last state
+    return gateUnavailable(cfg); // gate unreachable
   }
   await applyRules(open, cfg);
-  await api.storage.local.set({ lastOpen: open });
+  await api.storage.local.set({ lastOpen: open, open_until: openUntil });
 }
 globalThis.paygatePoll = paygatePoll;
 

@@ -3,7 +3,9 @@
 Doplněk každých 30 s zeptá brány na `GET {adresa brány}/api/status/{slug}`.
 Když je okno zavřené (`open: false`), přesměruje navigaci hlavního rámce na
 domény klienta na stránku brány (`page_url`); když je otevřené, pravidla smaže.
-Když brána neodpovídá nebo vrátí nesmysl, zůstane poslední stav.
+Když brána neodpovídá nebo vrátí nesmysl, platí poslední ohlášené okno (`open_until`):
+dokud neskončí, zůstane otevřeno; po jeho konci, nebo když doplněk nikdy nic neobdržel,
+se použijí pravidla pro zavřený stav.
 
 Nepřesměrovává samotnou stránku brány ani adresu brány (žádná smyčka).
 V kódu nejsou žádná tajemství; nastavení (adresa brány, slug) je jen v `storage.local` prohlížeče.
