@@ -131,7 +131,7 @@ impl Resolver {
             warn!("the local CA has expired: no certificate for {name}");
             return None;
         }
-        if name.is_empty() || !self.domains.iter().any(|d| covers(d, &name)) {
+        if !is_issuable_name(&name) || !self.domains.iter().any(|d| covers(d, &name)) {
             return None;
         }
         // A poisoned lock only means another handshake panicked; the map is still sound.
@@ -185,6 +185,19 @@ impl ResolvesServerCert for Resolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.certified_key(client_hello.server_name()?)
     }
+}
+
+/// A plain host name: no wildcard, no empty label, letters, digits, `-` and `_` only, and
+/// something rustls itself accepts as a DNS name.
+fn is_issuable_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        && rustls::pki_types::DnsName::try_from(name).is_ok()
 }
 
 /// DNS names the CA is permitted to vouch for.
@@ -334,6 +347,11 @@ mod tests {
     fn resolver_refuses_unlisted_sni() {
         let (_dir, resolver) = setup();
         for sni in ["google.com", "notyoutube.com", "youtube.com.evil.test", "com", "", "10.0.0.1", "evil.test/youtube.com"] {
+            assert!(resolver.certified_key(sni).is_none(), "{sni:?}");
+        }
+        // Wildcards, empty labels and names that are not valid DNS names get nothing, even
+        // under a client domain.
+        for sni in ["*.youtube.com", "a..youtube.com", "a b.youtube.com", "a\u{0}.youtube.com", "-.youtube.com", "ü.youtube.com"] {
             assert!(resolver.certified_key(sni).is_none(), "{sni:?}");
         }
         // Case and a trailing dot do not matter.
