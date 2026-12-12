@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, ensure, Result};
 use bitcoin::{base58, Address};
 use serde::Deserialize;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -134,6 +134,11 @@ impl Config {
     fn validate(&mut self) -> Result<()> {
         let network = parse_network(&self.chain.network)?;
         ensure!(self.chain.poll_seconds > 0, "chain.poll_seconds must be above 0");
+        // The site directory is served over HTTP; the ledger must never be reachable there.
+        ensure!(
+            !lexical_absolute(&self.db_path).starts_with(lexical_absolute(&self.site_dir)),
+            "db_path must not be inside site_dir"
+        );
 
         for (i, client) in self.clients.iter_mut().enumerate() {
             let n = i + 1;
@@ -186,6 +191,22 @@ impl Config {
             .iter()
             .find(|c| c.domains.iter().any(|domain| covers(domain, &host)))
     }
+}
+
+/// Absolute path with `.` and `..` resolved textually (the files need not exist yet).
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 pub(crate) fn normalize_domain(domain: &str) -> String {
@@ -631,6 +652,30 @@ mod tests {
         // A blank line ends the comment block.
         let split = format!("# {}\n\n# {}\n{}", w[..6].join(" "), w[6..].join(" "), base());
         load_str(&split).unwrap();
+    }
+
+    #[test]
+    fn rejects_db_path_inside_site_dir() {
+        let with = |top: &str| format!("{top}\n{}", base());
+        for (site, db) in [
+            ("site", "site/paygate.db"),
+            ("/var/lib/paygate/site", "/var/lib/paygate/site/sub/x.db"),
+            ("site", "./site/../site/x.db"),
+            ("site", "site"),
+            ("/srv/site", "/srv/site/../site/x.db"),
+        ] {
+            let text = with(&format!("site_dir = \"{site}\"\ndb_path = \"{db}\""));
+            let error = error_of(&text);
+            assert!(error.contains("db_path"), "{site} {db}: {error}");
+        }
+        for (site, db) in [
+            ("site", "paygate.db"),
+            ("site", "site2/paygate.db"),
+            ("site", "site/../paygate.db"),
+            ("/var/lib/paygate/site", "/var/lib/paygate/paygate.db"),
+        ] {
+            load_str(&with(&format!("site_dir = \"{site}\"\ndb_path = \"{db}\""))).unwrap();
+        }
     }
 
     #[test]
