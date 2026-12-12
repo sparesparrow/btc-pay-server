@@ -8,6 +8,7 @@ h1{font-size:1.4rem;margin:.5rem 0 1rem;overflow-wrap:anywhere}
 p{margin:.5rem 0}
 .muted{color:var(--muted);font-size:.9rem}
 .locked{font-weight:600}
+.warn{background:#b00020;color:#fff;font-weight:700;border-radius:8px;padding:.6rem;margin:0 0 .75rem;text-align:center}
 .qr{display:block;margin:0 auto 1rem;width:100%;max-width:15rem;height:auto;background:#fff;border-radius:8px}
 .addr{font:.85rem/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-all;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.5rem;margin:.5rem 0}
 .btn{display:block;width:100%;text-align:center;margin:.5rem 0;padding:.7rem 1rem;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);font:inherit;text-decoration:none;cursor:pointer}

@@ -23,7 +23,8 @@ gate_ip = "192.168.1.10"
 # Random URL token: openssl rand -hex 8
 slug = "k7f3q9d2m4x8a1b6"
 label = "Test"
-# BIP84 test vector. Replace before real use.
+# !!! TESTOVACÍ VEKTOR S VEŘEJNÝM PRIVÁTNÍM KLÍČEM – NIKDY NA NI NEPOSÍLEJ !!!
+# (BIP84 test vector: the private key is public. Replace before real use.)
 address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
 domains = ["paygate-test.example"]
 mode = "rewrite_to_gate"

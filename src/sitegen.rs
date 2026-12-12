@@ -7,6 +7,9 @@ use qrcode::render::svg;
 use qrcode::QrCode;
 use std::path::Path;
 
+/// First receiving address of the public BIP84 test mnemonic; anyone can spend from it.
+const TEST_VECTOR_ADDRESS: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+
 const CLIENT_HTML: &str = include_str!("../templates/client.html");
 const INDEX_HTML: &str = include_str!("../templates/index.html");
 const NOT_FOUND_HTML: &str = include_str!("../templates/404.html");
@@ -47,6 +50,19 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
             .as_deref()
             .and_then(origin_of)
             .map_or_else(|| "'none'".to_string(), |origin| escape(&origin));
+        // The BIP84 test vector (private key public) must never look like a place to pay.
+        let (banner, wallet) = if client.address == TEST_VECTOR_ADDRESS {
+            (
+                "<p class=\"warn\" role=\"alert\">TESTOVACÍ ADRESA S VEŘEJNÝM KLÍČEM – NIKDY NEPLAŤ</p>"
+                    .to_string(),
+                String::new(),
+            )
+        } else {
+            (
+                String::new(),
+                format!("<a class=\"btn primary\" href=\"{}\">Otevřít v peněžence</a>", escape(&uri)),
+            )
+        };
         let links: String = client
             .links
             .iter()
@@ -76,7 +92,8 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
                 ("STATUS_ORIGIN", status_origin),
                 ("QR", inline_svg.to_string()),
                 ("ADDRESS", escape(&client.address)),
-                ("URI", escape(&uri)),
+                ("BANNER", banner),
+                ("WALLET", wallet),
                 ("LINKS", links),
             ],
         );
@@ -272,16 +289,29 @@ mod tests {
     #[test]
     fn client_page_has_own_address_and_uri() {
         let (_dir, out) = built(&two());
-        let page = read(&out, "slug-aaaaaaaa/index.html");
-        assert!(page.contains(ADDR_A));
-        assert!(page.contains(&format!("href=\"{}\"", bip21(ADDR_A, None, ""))));
-        assert!(page.contains("Alfa"));
+        let page = read(&out, "slug-bbbbbbbb/index.html");
+        assert!(page.contains(ADDR_B));
+        assert!(page.contains(&format!("href=\"{}\"", bip21(ADDR_B, None, ""))));
+        assert!(page.contains("Beta"));
         assert!(page.contains("1000 sats = 1 hodina, minimum 500 sats"));
         assert!(page.contains("Okno se otevře po zachycení platby, obvykle do minuty."));
         assert!(page.contains("Otevřít v peněžence") && page.contains("Zkopírovat adresu"));
         assert!(page.contains(
             "Doména je zamčená. Pošli aspoň 500 sats na adresu, odemkne se do minuty."
         ));
+        assert!(!page.contains("TESTOVACÍ ADRESA"), "banner on a normal address");
+    }
+
+    #[test]
+    fn test_vector_address_gets_banner_and_no_wallet_button() {
+        let (_dir, out) = built(&two());
+        let page = read(&out, "slug-aaaaaaaa/index.html"); // ADDR_A, the public test vector
+        assert!(page.contains("TESTOVACÍ ADRESA S VEŘEJNÝM KLÍČEM – NIKDY NEPLAŤ"));
+        assert!(!page.contains("Otevřít v peněžence"));
+        assert!(!page.contains("bitcoin:"), "no payment link for a test vector");
+        // The address and the copy button stay, for looking at the page.
+        assert!(page.contains(ADDR_A) && page.contains("Zkopírovat adresu"));
+        assert!(!page.contains("{{"));
     }
 
     #[test]
