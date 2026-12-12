@@ -276,7 +276,12 @@ fn reject_private_table(table: &toml::Table) -> Result<()> {
 fn reject_private_value(value: &toml::Value) -> Result<()> {
     match value {
         toml::Value::String(s) => ensure!(!is_private(s), PRIVATE_FOUND),
-        toml::Value::Array(items) => items.iter().try_for_each(reject_private_value)?,
+        toml::Value::Array(items) => {
+            items.iter().try_for_each(reject_private_value)?;
+            // A phrase may be spread over the items of an array.
+            let joined: Vec<&str> = items.iter().filter_map(toml::Value::as_str).collect();
+            ensure!(!has_seed_words(&joined.join(" ")), PRIVATE_FOUND);
+        }
         toml::Value::Table(table) => reject_private_table(table)?,
         _ => {}
     }
@@ -626,6 +631,21 @@ mod tests {
         // A blank line ends the comment block.
         let split = format!("# {}\n\n# {}\n{}", w[..6].join(" "), w[6..].join(" "), base());
         load_str(&split).unwrap();
+    }
+
+    #[test]
+    fn rejects_seed_split_over_array_items() {
+        let w: Vec<&str> = PHRASE.split(' ').collect();
+        assert_eq!(w.len(), 12);
+        // One word per line, so no single line holds a phrase.
+        let items: Vec<String> = w.iter().map(|word| format!("  \"{word}\",")).collect();
+        let text = format!("allowed_origins = [\n{}\n]\n{}", items.join("\n"), base());
+        let error = error_of(&text);
+        assert!(error.contains("PRIVATE"), "{error}");
+        assert!(!error.contains("legal winner"), "{error}");
+        // Eleven items are not a phrase.
+        let items: Vec<String> = w[..11].iter().map(|word| format!("  \"{word}\",")).collect();
+        load_str(&format!("allowed_origins = [\n{}\n]\n{}", items.join("\n"), base())).unwrap();
     }
 
     #[test]
