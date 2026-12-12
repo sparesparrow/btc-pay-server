@@ -442,6 +442,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_after_expiry_closes_on_first_tick() {
+        let rig = Rig::new(vec![paused()]).await;
+        rig.accept_all().await;
+        rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
+        {
+            let (watcher, _ledger) = rig.start();
+            watcher.tick(at(0)).await;
+        }
+
+        // Down past the end of the window.
+        let (watcher, ledger) = rig.start();
+        let report = watcher.tick(at(90)).await;
+        assert_eq!(report.closed, [SLUG]);
+        assert_eq!(rig.patches().await.last(), Some(&change("a.example", BLOCK)));
+        assert_eq!(window(&ledger).open_until, None);
+    }
+
+    #[tokio::test]
     async fn dry_run_then_real_restart_applies_open_window() {
         let mut rig = Rig::new(vec![paused()]).await;
         rig.accept_all().await;
