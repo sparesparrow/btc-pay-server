@@ -11,7 +11,7 @@ name = "paygate"
 path = "src/main.rs"
 
 [dependencies]
-actix-web = "4"
+actix-web = { version = "4", features = ["rustls-0_23"] }
 actix-files = "0.6"
 actix-cors = "0.7"
 anyhow = "1"
@@ -19,13 +19,19 @@ bitcoin = "0.32"
 chrono = { version = "0.4", features = ["serde"] }
 env_logger = "0.11"
 log = "0.4"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+time = "0.3"
 toml = "0.8"
+x509-parser = "0.16"
 
 [dev-dependencies]
 tempfile = "3"

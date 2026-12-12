@@ -1,0 +1,344 @@
+//! Per-SNI leaf certificates signed by the local CA, for the https replacement page.
+
+use crate::ca;
+use crate::config::{covers, normalize_domain};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use log::warn;
+use rcgen::{
+    CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use time::{Duration, OffsetDateTime};
+use x509_parser::extensions::{GeneralName, ParsedExtension};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+const LEAF_VALID_DAYS: i64 = 30;
+/// A leaf with less than this left is replaced on its next use.
+const RENEW_BEFORE_DAYS: i64 = 2;
+/// Names covered by a domain are unbounded (`a.youtube.com`, `b.youtube.com`, ...); never
+/// let a client make the cache grow without limit.
+const CACHE_LIMIT: usize = 256;
+
+/// The ring provider, which keeps aws-lc (a C build) out of the tree. ring has no
+/// post-quantum groups, hence the deprecation that is accepted here.
+#[allow(deprecated)]
+pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Issues (and caches) a short-lived certificate for each requested name that belongs to a
+/// client; every other server name gets no certificate at all.
+pub struct Resolver {
+    domains: Vec<String>,
+    issuer: rcgen::Certificate,
+    key: KeyPair,
+    cache: Mutex<HashMap<String, (Arc<CertifiedKey>, OffsetDateTime)>>,
+}
+
+impl std::fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolver").field("domains", &self.domains).finish_non_exhaustive()
+    }
+}
+
+impl Resolver {
+    pub fn new(ca_dir: &Path, domains: Vec<String>) -> Result<Resolver> {
+        let key_path = ca_dir.join(ca::KEY_FILE);
+        let pem = std::fs::read_to_string(&key_path)
+            .with_context(|| format!("cannot read {}", key_path.display()))?;
+        let key = KeyPair::from_pem(&pem).context("ca.key is not a usable private key")?;
+        let der = ca::read_cert_der(ca_dir)?;
+        let (_, cert) = X509Certificate::from_der(&der)
+            .map_err(|_| anyhow!("ca.crt is not a valid certificate"))?;
+        ensure!(
+            cert.public_key().subject_public_key.data.as_ref() == rcgen::PublicKeyData::der_bytes(&key),
+            "ca.key does not belong to ca.crt"
+        );
+
+        let permitted = permitted_dns(&cert);
+        let domains: Vec<String> = domains.iter().map(|d| normalize_domain(d)).collect();
+        for domain in &domains {
+            if !permitted.iter().any(|p| covers(p, domain)) {
+                bail!(
+                    "domain {domain} is not covered by the name constraints of ca.crt: \
+                     spusť paygate ca init a znovu nainstaluj ca.crt"
+                );
+            }
+        }
+        // Only the name and key usage of the issuer are used when signing a leaf.
+        let issuer = ca::issuer_params().self_signed(&key)?;
+        Ok(Resolver { domains, issuer, key, cache: Mutex::new(HashMap::new()) })
+    }
+
+    /// The certificate for `sni`, or `None` when it is not a client domain or a subdomain.
+    pub fn certified_key(&self, sni: &str) -> Option<Arc<CertifiedKey>> {
+        self.certified_key_at(sni, OffsetDateTime::now_utc())
+    }
+
+    fn certified_key_at(&self, sni: &str, now: OffsetDateTime) -> Option<Arc<CertifiedKey>> {
+        let name = normalize_domain(sni);
+        if name.is_empty() || !self.domains.iter().any(|d| covers(d, &name)) {
+            return None;
+        }
+        let mut cache = self.cache.lock().ok()?;
+        if let Some((key, expires)) = cache.get(&name) {
+            if *expires - now > Duration::days(RENEW_BEFORE_DAYS) {
+                return Some(key.clone());
+            }
+        }
+        let (key, expires) = match self.issue(&name, now) {
+            Ok(issued) => issued,
+            Err(e) => {
+                warn!("no certificate for {name}: {e:#}");
+                return None;
+            }
+        };
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(name, (key.clone(), expires));
+        Some(key)
+    }
+
+    fn issue(&self, name: &str, now: OffsetDateTime) -> Result<(Arc<CertifiedKey>, OffsetDateTime)> {
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![SanType::DnsName(name.to_string().try_into()?)];
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.not_before = now - Duration::hours(1);
+        params.not_after = now + Duration::days(LEAF_VALID_DAYS);
+        let expires = params.not_after;
+
+        let leaf_key = KeyPair::generate()?;
+        let cert = params.signed_by(&leaf_key, &self.issuer, &self.key)?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(
+            &PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        )?;
+        let chain = vec![CertificateDer::from(cert.der().to_vec())];
+        Ok((Arc::new(CertifiedKey::new(chain, signing_key)), expires))
+    }
+}
+
+impl ResolvesServerCert for Resolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.certified_key(client_hello.server_name()?)
+    }
+}
+
+/// DNS names the CA is permitted to vouch for.
+fn permitted_dns(cert: &X509Certificate) -> Vec<String> {
+    let mut names = Vec::new();
+    for ext in cert.extensions() {
+        if let ParsedExtension::NameConstraints(nc) = ext.parsed_extension() {
+            for subtree in nc.permitted_subtrees.iter().flatten() {
+                if let GeneralName::DNSName(name) = &subtree.base {
+                    names.push(normalize_domain(name));
+                }
+            }
+        }
+    }
+    names
+}
+
+pub fn server_config(resolver: Arc<Resolver>) -> Result<rustls::ServerConfig> {
+    Ok(rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver))
+}
+
+/// The https configuration, or `None` (with a warning) when port 443 should stay off.
+pub fn load_server_config(dir: &Path, domains: &[String]) -> Option<Arc<rustls::ServerConfig>> {
+    if !dir.join(ca::CERT_FILE).exists() || !dir.join(ca::KEY_FILE).exists() {
+        warn!(
+            "no {} / {} in {}: https on port 443 is off (run `paygate ca init`)",
+            ca::CERT_FILE,
+            ca::KEY_FILE,
+            dir.display()
+        );
+        return None;
+    }
+    match Resolver::new(dir, domains.to_vec()).and_then(|r| server_config(Arc::new(r))) {
+        Ok(config) => Some(Arc::new(config)),
+        Err(e) => {
+            warn!("https on port 443 is off: {e:#}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::pki_types::{ServerName, UnixTime};
+    use rustls::RootCertStore;
+
+    fn domains() -> Vec<String> {
+        vec!["youtube.com".into(), "paygate-test.example".into()]
+    }
+
+    fn setup() -> (tempfile::TempDir, Resolver) {
+        let dir = tempfile::tempdir().unwrap();
+        ca::init(dir.path(), &domains()).unwrap();
+        let resolver = Resolver::new(dir.path(), domains()).unwrap();
+        (dir, resolver)
+    }
+
+    fn roots(dir: &Path) -> Arc<RootCertStore> {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca::read_cert_der(dir).unwrap().into()).unwrap();
+        Arc::new(roots)
+    }
+
+    fn verify(dir: &Path, key: &CertifiedKey, name: &str) -> Result<(), rustls::Error> {
+        let verifier = WebPkiServerVerifier::builder_with_provider(roots(dir), provider())
+            .build()
+            .unwrap();
+        verifier
+            .verify_server_cert(
+                &key.cert[0],
+                &[],
+                &ServerName::try_from(name.to_string()).unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .map(|_| ())
+    }
+
+    #[test]
+    fn leaf_for_gated_domain_verifies_against_ca() {
+        let (dir, resolver) = setup();
+        for name in ["youtube.com", "www.youtube.com", "paygate-test.example"] {
+            let key = resolver.certified_key(name).expect(name);
+            verify(dir.path(), &key, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        // A certificate for one name is not valid for another.
+        let key = resolver.certified_key("youtube.com").unwrap();
+        assert!(verify(dir.path(), &key, "www.youtube.com").is_err());
+    }
+
+    #[test]
+    fn resolver_refuses_unlisted_sni() {
+        let (_dir, resolver) = setup();
+        for sni in ["google.com", "notyoutube.com", "youtube.com.evil.test", "com", "", "10.0.0.1", "evil.test/youtube.com"] {
+            assert!(resolver.certified_key(sni).is_none(), "{sni:?}");
+        }
+        // Case and a trailing dot do not matter.
+        assert!(resolver.certified_key("WWW.YouTube.com.").is_some());
+    }
+
+    #[test]
+    fn leaf_has_only_requested_san_and_30_days() {
+        let (_dir, resolver) = setup();
+        let key = resolver.certified_key("www.youtube.com").unwrap();
+        let (_, cert) = X509Certificate::from_der(&key.cert[0]).unwrap();
+        let san = cert.subject_alternative_name().unwrap().unwrap().value;
+        assert_eq!(san.general_names.len(), 1);
+        assert!(matches!(&san.general_names[0], GeneralName::DNSName("www.youtube.com")));
+        let days = (cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp()) / 86400;
+        assert!((30..=31).contains(&days), "{days}");
+        assert!(!cert.basic_constraints().unwrap().is_some_and(|bc| bc.value.ca));
+    }
+
+    #[test]
+    fn leaf_is_cached_and_renewed_before_expiry() {
+        let (_dir, resolver) = setup();
+        let a = resolver.certified_key("youtube.com").unwrap();
+        let b = resolver.certified_key("youtube.com").unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let later = OffsetDateTime::now_utc() + ::time::Duration::days(29);
+        let c = resolver.certified_key_at("youtube.com", later).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c), "a certificate close to expiry must be replaced");
+    }
+
+    #[test]
+    fn adding_domain_requires_reinit() {
+        let dir = tempfile::tempdir().unwrap();
+        ca::init(dir.path(), &domains()).unwrap();
+        let mut more = domains();
+        more.push("vimeo.com".into());
+        let err = Resolver::new(dir.path(), more).unwrap_err().to_string();
+        assert!(err.contains("vimeo.com"), "{err}");
+        assert!(err.contains("spusť paygate ca init a znovu nainstaluj ca.crt"), "{err}");
+    }
+
+    #[test]
+    fn key_that_does_not_match_certificate_is_rejected() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        ca::init(a.path(), &domains()).unwrap();
+        ca::init(b.path(), &domains()).unwrap();
+        std::fs::copy(b.path().join("ca.key"), a.path().join("ca.key")).unwrap();
+        let err = Resolver::new(a.path(), domains()).unwrap_err().to_string();
+        assert!(err.contains("does not belong"), "{err}");
+    }
+
+    #[test]
+    fn handshake_works_for_client_domain_and_fails_otherwise() {
+        let (dir, resolver) = setup();
+        let server = Arc::new(server_config(Arc::new(resolver)).unwrap());
+        let client = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots(dir.path()))
+                .with_no_client_auth(),
+        );
+        let handshake = |name: &str| -> bool {
+            let mut c = rustls::ClientConnection::new(
+                client.clone(),
+                ServerName::try_from(name.to_string()).unwrap(),
+            )
+            .unwrap();
+            let mut s = rustls::ServerConnection::new(server.clone()).unwrap();
+            for _ in 0..10 {
+                let mut buf = Vec::new();
+                while c.wants_write() {
+                    c.write_tls(&mut buf).unwrap();
+                }
+                s.read_tls(&mut buf.as_slice()).unwrap();
+                if s.process_new_packets().is_err() {
+                    return false;
+                }
+                let mut buf = Vec::new();
+                while s.wants_write() {
+                    s.write_tls(&mut buf).unwrap();
+                }
+                if !buf.is_empty() {
+                    c.read_tls(&mut buf.as_slice()).unwrap();
+                    if c.process_new_packets().is_err() {
+                        return false;
+                    }
+                }
+                if !c.is_handshaking() && !s.is_handshaking() {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(handshake("youtube.com"));
+        assert!(handshake("www.youtube.com"));
+        assert!(!handshake("google.com"));
+    }
+
+    #[test]
+    fn missing_ca_means_no_tls_config() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_server_config(dir.path(), &domains()).is_none());
+        ca::init(dir.path(), &domains()).unwrap();
+        assert!(load_server_config(dir.path(), &domains()).is_some());
+        // A certificate that does not cover the configured domains is only a warning too.
+        let mut more = domains();
+        more.push("vimeo.com".into());
+        assert!(load_server_config(dir.path(), &more).is_none());
+    }
+}

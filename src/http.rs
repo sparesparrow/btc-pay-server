@@ -210,6 +210,7 @@ mod tests {
             listen: "127.0.0.1:0".into(),
             site_dir: site,
             db_path: dir.path().join("paygate.db"),
+            tls_dir: "ca".into(),
             public_status_url: None,
             allowed_origins: vec!["https://gate.example".into()],
             chain: ChainConfig::default(),

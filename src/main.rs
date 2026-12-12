@@ -1,5 +1,6 @@
 //! `paygate`: pay to a client's address to open a NextDNS time window.
 
+mod ca;
 mod config;
 mod credit;
 mod http;
@@ -7,16 +8,17 @@ mod ledger;
 mod nextdns;
 mod onchain;
 mod sitegen;
+mod tls;
 mod watcher;
 
 use actix_web::HttpServer;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use log::{info, warn};
 use std::path::Path;
 use std::sync::Arc;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: paygate <gen|serve|check-nextdns> [--config paygate.toml]";
+const USAGE: &str = "usage: paygate <gen|serve|check-nextdns> [--config paygate.toml]\n       paygate ca <init|export|fingerprint> [--dir DIR] [--config paygate.toml] [--force]";
 
 fn main() -> ExitCode {
     env_logger::init();
@@ -31,6 +33,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<ExitCode> {
+    if args.first().is_some_and(|a| a == "ca") {
+        return ca_command(&args[1..]);
+    }
     let (command, config_path) = match args {
         [command] => (command.as_str(), "paygate.toml"),
         [command, flag, path] if flag == "--config" => (command.as_str(), path.as_str()),
@@ -51,6 +56,58 @@ fn run(args: &[String]) -> Result<ExitCode> {
     serve(config)
 }
 
+/// `paygate ca init|export|fingerprint`: the local CA for the https replacement page.
+fn ca_command(args: &[String]) -> Result<ExitCode> {
+    let Some((action, mut rest)) = args.split_first().map(|(a, r)| (a.as_str(), r)) else {
+        bail!(USAGE);
+    };
+    let (mut dir, mut config_path, mut force) = (None, "paygate.toml", false);
+    while let Some((flag, tail)) = rest.split_first() {
+        rest = tail;
+        match flag.as_str() {
+            "--force" => force = true,
+            "--dir" | "--config" => {
+                let Some((value, tail)) = rest.split_first() else {
+                    bail!(USAGE);
+                };
+                rest = tail;
+                if flag == "--dir" {
+                    dir = Some(std::path::PathBuf::from(value));
+                } else {
+                    config_path = value;
+                }
+            }
+            _ => bail!(USAGE),
+        }
+    }
+    if !matches!(action, "init" | "export" | "fingerprint") || (force && action != "init") {
+        bail!(USAGE);
+    }
+    let config = config::Config::load(Path::new(config_path))?;
+    let dir = dir.unwrap_or_else(|| config.tls_dir.clone());
+    match action {
+        "init" => {
+            let domains: Vec<String> =
+                config.clients.iter().flat_map(|c| c.domains.clone()).collect();
+            if force {
+                ca::init_with(&dir, &domains, true)?;
+            } else {
+                ca::init(&dir, &domains)?;
+            }
+            println!("CA written to {} (ca.key stays on this machine)", dir.display());
+            println!("SHA-256 {}", ca::fingerprint(&dir)?);
+            println!("Install {} on the devices, compare the fingerprint there.", ca::export(&dir).display());
+        }
+        "export" => {
+            let path = ca::export(&dir);
+            ensure!(path.exists(), "{} does not exist (run `paygate ca init`)", path.display());
+            println!("{}", path.display());
+        }
+        _ => println!("{}", ca::fingerprint(&dir)?),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Generates the site, starts the watcher in the background and serves HTTP.
 fn serve(config: config::Config) -> Result<ExitCode> {
     // The key stays in the environment; the message does not repeat any value.
@@ -64,6 +121,8 @@ fn serve(config: config::Config) -> Result<ExitCode> {
     let ledger = Arc::new(ledger::Ledger::open(&config.db_path)?);
     let listen = config.listen.clone();
     let cfg = Arc::new(config);
+    let all_domains: Vec<String> = cfg.clients.iter().flat_map(|c| c.domains.clone()).collect();
+    let tls_config = tls::load_server_config(&cfg.tls_dir, &all_domains);
 
     let dns = Arc::new(nextdns::NextDns::new(
         key.unwrap_or_default(),
@@ -97,6 +156,18 @@ fn serve(config: config::Config) -> Result<ExitCode> {
             Some(listener) => server.listen(listener)?,
             None => server,
         };
+        if let Some(tls_config) = tls_config {
+            // A failed bind (no privilege, port taken) must not stop the http side.
+            match std::net::TcpListener::bind("0.0.0.0:443") {
+                Ok(listener) => {
+                    server = server
+                        .listen_rustls_0_23(listener, (*tls_config).clone())
+                        .context("cannot serve https on 0.0.0.0:443")?;
+                    info!("https on 0.0.0.0:443");
+                }
+                Err(e) => warn!("not listening on 0.0.0.0:443 ({e}); https replacement page is off"),
+            }
+        }
         info!("listening on {listen}");
         server.run().await?;
         Ok(ExitCode::SUCCESS)

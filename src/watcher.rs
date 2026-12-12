@@ -296,6 +296,7 @@ mod tests {
                     listen: "127.0.0.1:0".into(),
                     site_dir: "site".into(),
                     db_path: "paygate.db".into(),
+                    tls_dir: "ca".into(),
                     public_status_url: None,
                     allowed_origins: Vec::new(),
                     chain: ChainConfig::default(),

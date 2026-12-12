@@ -17,6 +17,9 @@ pub struct Config {
     pub site_dir: PathBuf,
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
+    /// Directory with `ca.key` and `ca.crt` for https on port 443 (optional).
+    #[serde(default = "default_tls_dir")]
+    pub tls_dir: PathBuf,
     #[serde(default)]
     pub public_status_url: Option<String>,
     /// Extra origins allowed to read the status API from a browser.
@@ -102,6 +105,9 @@ fn default_listen() -> String {
 }
 fn default_site_dir() -> PathBuf {
     "site".into()
+}
+fn default_tls_dir() -> PathBuf {
+    "/var/lib/paygate/ca".into()
 }
 fn default_db_path() -> PathBuf {
     "paygate.db".into()
@@ -230,7 +236,7 @@ fn is_valid_slug(slug: &str) -> bool {
 }
 
 /// `host` is `domain` itself or one of its subdomains.
-fn covers(domain: &str, host: &str) -> bool {
+pub(crate) fn covers(domain: &str, host: &str) -> bool {
     host.strip_suffix(domain)
         .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
