@@ -44,7 +44,13 @@ pub fn init_with(dir: &Path, domains: &[String], force: bool) -> Result<()> {
     let dns = |d: &String| GeneralSubtree::DnsName(d.trim().trim_end_matches('.').to_lowercase());
     let constraints = || -> Result<NameConstraints> {
         Ok(NameConstraints {
-            permitted_subtrees: domains.iter().map(dns).collect(),
+            // `invalid` can never be satisfied: with no permitted e-mail subtree, any
+            // e-mail SAN would be unconstrained.
+            permitted_subtrees: domains
+                .iter()
+                .map(dns)
+                .chain([GeneralSubtree::Rfc822Name("invalid".into())])
+                .collect(),
             // No certificate for an IP address, whatever the DNS constraints say.
             excluded_subtrees: vec![
                 GeneralSubtree::IpAddress(CidrSubnet::from_str("0.0.0.0/0").map_err(|()| anyhow!("cidr"))?),
@@ -209,6 +215,16 @@ mod tests {
             let (_, _, v4, v6, _) = nc(&cert);
             assert_eq!(v4, [vec![0u8; 8]]);
             assert_eq!(v6, [vec![0u8; 32]]);
+        }
+    }
+
+    #[test]
+    fn ca_permits_only_an_unsatisfiable_email_name() {
+        let (_dir, root, int) = make();
+        for der in [&root, &int] {
+            let (_, cert) = X509Certificate::from_der(der).unwrap();
+            let (_, _, _, _, mail) = nc(&cert);
+            assert_eq!(mail, ["invalid"]);
         }
     }
 

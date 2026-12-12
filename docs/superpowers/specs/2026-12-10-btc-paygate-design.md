@@ -83,6 +83,12 @@ Chyba certifikátu místo stránky je nepřijatelná. Zařízení jsou vlastní,
 - **A – vlastní CA na zařízeních:** brána vystavuje certifikáty pro domény klientů podepsané vlastní CA, která má
   Name Constraints jen na tyto domény. CA se jednou nainstaluje do tabletu a telefonu. Funguje v prohlížečích
   (i HSTS domény, protože certifikát je pro zařízení platný); aplikace uživatelské CA ignorují. Nová doména = nová CA.
+  CA je dvouúrovňová: `ca init` vygeneruje kořenový klíč jen v paměti, podepíše jím mezilehlou CA se stejnými kritickými
+  Name Constraints (povolené jsou domény klientů a nesplnitelné `rfc822Name invalid`, zakázané 0.0.0.0/0 a ::/0)
+  a kořenový klíč zahodí. Na disku jsou `ca.crt` (kořen, instaluje se do zařízení), `int.crt` a `int.key`.
+  Zbytkové riziko: Name Constraints neomezují Common Name. Starý klient, který při chybějícím SAN kontroluje CN,
+  by přijal certifikát s CN mimo domény klientů; všechny dnešní prohlížeče a Android CN ignorují a naše listy mají
+  vždy SAN. Neomezené zůstávají i typy jmen URI, directoryName a otherName, které prohlížeče pro TLS server nepoužívají.
 - **B – doplněk prohlížeče:** při zavřeném okně přesměruje domény klientů na stránku s adresou. Bez certifikátů,
   jen v prohlížeči s doplňkem (počítač, Firefox na Androidu).
 - **C – Tasker na Androidu:** při otevření hlídané aplikace a zavřeném okně otevře stránku s adresou. Pro aplikace.
