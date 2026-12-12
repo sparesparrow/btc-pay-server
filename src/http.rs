@@ -1,0 +1,410 @@
+//! HTTP: the status API and the static site, with the gate page on client domains.
+
+use crate::config::Config;
+use crate::ledger::Ledger;
+use actix_cors::Cors;
+use actix_files::NamedFile;
+use actix_web::body::MessageBody;
+use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
+use actix_web::http::header::{HeaderValue, CACHE_CONTROL, HOST};
+use actix_web::http::StatusCode;
+use actix_web::{web, App, Error, HttpRequest, HttpResponse};
+use chrono::{SecondsFormat, Utc};
+use serde_json::json;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+struct State {
+    ledger: Arc<Ledger>,
+    cfg: Arc<Config>,
+}
+
+/// The status API, `GET /api/client/{slug}` and the static site. A request whose `Host`
+/// belongs to a client gets that client's page on any path and method.
+pub fn app(
+    ledger: Arc<Ledger>,
+    cfg: Arc<Config>,
+) -> App<
+    impl ServiceFactory<
+        ServiceRequest,
+        Config = (),
+        Response = ServiceResponse<impl MessageBody>,
+        Error = Error,
+        InitError = (),
+    >,
+> {
+    let origins = cfg.clone();
+    let cors = Cors::default()
+        .allowed_methods(["GET"])
+        // A foreign origin simply gets no CORS headers; it is not an error.
+        .block_on_origin_mismatch(false)
+        .allowed_origin_fn(move |origin, _| {
+            origin
+                .to_str()
+                .is_ok_and(|origin| origin_allowed(&origins, origin))
+        });
+    App::new()
+        .app_data(web::Data::new(State { ledger, cfg }))
+        .wrap(cors)
+        .route("/api/status/{slug}", web::get().to(status))
+        .route("/api/client/{slug}", web::get().to(client_info))
+        .default_service(web::to(site))
+}
+
+/// Configured origins, and `http(s)://` of a client domain or its subdomain.
+fn origin_allowed(cfg: &Config, origin: &str) -> bool {
+    if cfg
+        .allowed_origins
+        .iter()
+        .any(|allowed| allowed.trim_end_matches('/') == origin)
+    {
+        return true;
+    }
+    origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .is_some_and(|host| !host.contains(['/', '@']) && cfg.client_for_host(host).is_some())
+}
+
+fn json_response(status: StatusCode, body: serde_json::Value) -> HttpResponse {
+    HttpResponse::build(status)
+        .insert_header((CACHE_CONTROL, "no-store"))
+        .json(body)
+}
+
+async fn status(state: web::Data<State>, slug: web::Path<String>) -> HttpResponse {
+    let slug = slug.into_inner();
+    if !state.cfg.clients.iter().any(|c| c.slug == slug) {
+        return HttpResponse::NotFound().finish();
+    }
+    match state.ledger.status(&slug, Utc::now()) {
+        Ok(status) => json_response(
+            StatusCode::OK,
+            json!({
+                "open": status.open,
+                "open_until": status.open_until.map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            }),
+        ),
+        Err(e) => {
+            log::error!("status of {slug}: {e:#}");
+            HttpResponse::InternalServerError().finish()
+        }
+    }
+}
+
+/// Only the client's own domains and page address, so the extension needs no other data.
+async fn client_info(state: web::Data<State>, slug: web::Path<String>) -> HttpResponse {
+    let slug = slug.into_inner();
+    let Some(client) = state.cfg.clients.iter().find(|c| c.slug == slug) else {
+        return HttpResponse::NotFound().finish();
+    };
+    let base = match &state.cfg.public_status_url {
+        Some(url) => url.trim_end_matches('/').to_string(),
+        None => format!("http://{}", state.cfg.nextdns.gate_ip),
+    };
+    json_response(
+        StatusCode::OK,
+        json!({"domains": client.domains, "page_url": format!("{base}/{slug}/")}),
+    )
+}
+
+async fn site(req: HttpRequest, state: web::Data<State>) -> HttpResponse {
+    let root = &state.cfg.site_dir;
+    let host = req.headers().get(HOST).and_then(|h| h.to_str().ok());
+    if let Some(client) = host.and_then(|host| state.cfg.client_for_host(host)) {
+        // Never cached: after payment the same address must show the real site.
+        let page = root.join(&client.slug).join("index.html");
+        return match serve(&req, &page, StatusCode::OK).await {
+            Some(mut response) => {
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            None => HttpResponse::ServiceUnavailable().body("site not generated"),
+        };
+    }
+    if let Some(path) = safe_path(root, req.uri().path()) {
+        if let Some(response) = serve(&req, &path, StatusCode::OK).await {
+            return response;
+        }
+    }
+    serve(&req, &root.join("404.html"), StatusCode::NOT_FOUND)
+        .await
+        .unwrap_or_else(|| HttpResponse::NotFound().body("not found"))
+}
+
+/// `root` joined with the request path; `None` for anything leaving `root`.
+fn safe_path(root: &Path, request_path: &str) -> Option<PathBuf> {
+    // Percent escapes are never needed by the generated site, and `%2e%2e` must not pass.
+    if request_path.contains(['%', '\\', '\0']) {
+        return None;
+    }
+    let mut path = root.to_path_buf();
+    for component in Path::new(request_path.trim_start_matches('/')).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if path.is_dir() {
+        path.push("index.html");
+    }
+    Some(path)
+}
+
+async fn serve(req: &HttpRequest, path: &Path, status: StatusCode) -> Option<HttpResponse> {
+    let file = NamedFile::open_async(path).await.ok()?;
+    let mut response = file.into_response(req);
+    *response.status_mut() = status;
+    Some(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ChainConfig, Client, Mode, NextDnsConfig};
+    use crate::onchain::Incoming;
+    use actix_web::http::header;
+    use actix_web::test::{call_service, init_service, read_body, TestRequest};
+    use chrono::{Duration, Utc};
+    use tempfile::TempDir;
+
+    const ADDR_A: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+    const ADDR_B: &str = "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g";
+
+    struct Rig {
+        dir: TempDir,
+        ledger: Arc<Ledger>,
+        cfg: Arc<Config>,
+    }
+
+    fn client(slug: &str, address: &str, domain: &str) -> Client {
+        Client {
+            slug: slug.into(),
+            label: "Test".into(),
+            address: address.into(),
+            domains: vec![domain.into()],
+            mode: Mode::RewriteToGate,
+            price_sats_per_hour: 1000,
+            min_sats: 500,
+            links: Vec::new(),
+            webhook: None,
+        }
+    }
+
+    fn rig_with(edit: impl FnOnce(&mut Config)) -> Rig {
+        let dir = TempDir::new().unwrap();
+        let site = dir.path().join("site");
+        for (slug, page) in [("slug-aaaaaaaa", "PAGE-A"), ("slug-bbbbbbbb", "PAGE-B")] {
+            std::fs::create_dir_all(site.join(slug)).unwrap();
+            std::fs::write(site.join(slug).join("index.html"), page).unwrap();
+        }
+        std::fs::write(site.join("index.html"), "INDEX").unwrap();
+        std::fs::write(site.join("404.html"), "NOT-FOUND").unwrap();
+        std::fs::write(site.join("style.css"), "CSS").unwrap();
+        let mut cfg = Config {
+            listen: "127.0.0.1:0".into(),
+            site_dir: site,
+            db_path: dir.path().join("paygate.db"),
+            public_status_url: None,
+            allowed_origins: vec!["https://gate.example".into()],
+            chain: ChainConfig::default(),
+            nextdns: NextDnsConfig {
+                profile: "abc123".into(),
+                dry_run: false,
+                gate_ip: "192.168.1.10".parse().unwrap(),
+            },
+            clients: vec![
+                client("slug-aaaaaaaa", ADDR_A, "alfa.example"),
+                client("slug-bbbbbbbb", ADDR_B, "beta.example"),
+            ],
+        };
+        edit(&mut cfg);
+        let ledger = Arc::new(Ledger::open(&cfg.db_path).unwrap());
+        Rig {
+            dir,
+            ledger,
+            cfg: Arc::new(cfg),
+        }
+    }
+
+    fn rig() -> Rig {
+        rig_with(|_| {})
+    }
+
+    fn get(host: &str, path: &str) -> TestRequest {
+        TestRequest::get()
+            .uri(path)
+            .insert_header((header::HOST, host))
+    }
+
+    async fn body_of(
+        response: ServiceResponse<impl MessageBody>,
+    ) -> (actix_web::http::StatusCode, actix_web::http::header::HeaderMap, String) {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_body(response).await;
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    macro_rules! fetch {
+        ($rig:expr, $request:expr) => {{
+            let app = init_service(app($rig.ledger.clone(), $rig.cfg.clone())).await;
+            body_of(call_service(&app, $request.to_request()).await).await
+        }};
+    }
+
+    #[actix_web::test]
+    async fn gated_host_any_path_shows_client_page() {
+        let rig = rig();
+        for path in ["/", "/watch?v=1", "/a/b/c.js", "/style.css", "/api/other", "/slug-bbbbbbbb/"] {
+            let (status, _, body) = fetch!(rig, get("alfa.example", path));
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(body, "PAGE-A", "{path}");
+        }
+        // Subdomain of the client's domain.
+        let (status, _, body) = fetch!(rig, get("www.Beta.example.", "/x"));
+        assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-B"));
+        // Other methods as well: the browser may POST to the blocked site.
+        let (status, _, body) = fetch!(rig, TestRequest::post().uri("/x").insert_header((header::HOST, "alfa.example")));
+        assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"));
+    }
+
+    #[actix_web::test]
+    async fn host_with_port_routes_to_client() {
+        let rig = rig();
+        let (status, _, body) = fetch!(rig, get("alfa.example:8080", "/anything"));
+        assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"));
+        let (_, _, body) = fetch!(rig, get("notalfa.example:80", "/"));
+        assert_eq!(body, "INDEX");
+    }
+
+    #[actix_web::test]
+    async fn gated_page_is_no_store() {
+        let rig = rig();
+        let (_, headers, _) = fetch!(rig, get("alfa.example", "/"));
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+    }
+
+    #[actix_web::test]
+    async fn serves_client_page() {
+        let rig = rig();
+        let (status, _, body) = fetch!(rig, get("gate.example", "/slug-aaaaaaaa/"));
+        assert_eq!((status.as_u16(), body.as_str()), (200, "PAGE-A"));
+        let (_, _, body) = fetch!(rig, get("gate.example", "/slug-bbbbbbbb/index.html"));
+        assert_eq!(body, "PAGE-B");
+        let (_, _, body) = fetch!(rig, get("gate.example", "/"));
+        assert_eq!(body, "INDEX");
+        let (_, _, body) = fetch!(rig, get("gate.example", "/style.css"));
+        assert_eq!(body, "CSS");
+        let (status, _, body) = fetch!(rig, get("gate.example", "/nope"));
+        assert_eq!((status.as_u16(), body.as_str()), (404, "NOT-FOUND"));
+        // No way out of the site directory.
+        std::fs::write(rig.dir.path().join("secret.txt"), "SECRET").unwrap();
+        for path in ["/../secret.txt", "/%2e%2e/secret.txt", "/slug-aaaaaaaa/../../secret.txt", "//etc/passwd"] {
+            let (status, _, body) = fetch!(rig, get("gate.example", path));
+            assert_ne!(body, "SECRET", "{path}");
+            assert_eq!(status, 404, "{path}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn status_open_and_closed() {
+        let rig = rig();
+        let (status, _, body) = fetch!(rig, get("gate.example", "/api/status/slug-aaaaaaaa"));
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json, serde_json::json!({"open": false, "open_until": null}));
+
+        let now = Utc::now();
+        let payment = Incoming { txid: "t1".into(), sats: 1000, confirmations: 0, spends: vec![] };
+        let until = rig.ledger.record_payment("slug-aaaaaaaa", &payment, 60, now).unwrap().unwrap();
+        let (_, headers, body) = fetch!(rig, get("gate.example", "/api/status/slug-aaaaaaaa"));
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["open"], true);
+        let stated = chrono::DateTime::parse_from_rfc3339(json["open_until"].as_str().unwrap()).unwrap();
+        assert_eq!(stated.timestamp(), until.timestamp());
+        assert!(until > now + Duration::minutes(59));
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        // The other client is untouched.
+        let (_, _, body) = fetch!(rig, get("gate.example", "/api/status/slug-bbbbbbbb"));
+        assert!(body.contains("false"), "{body}");
+        // The API also answers on a gated host.
+        let (_, _, body) = fetch!(rig, get("alfa.example", "/api/status/slug-aaaaaaaa"));
+        assert!(body.contains("\"open\":true"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn status_unknown_slug_404() {
+        let rig = rig();
+        let (status, _, body) = fetch!(rig, get("gate.example", "/api/status/slug-unknown00"));
+        assert_eq!(status, 404);
+        assert!(!body.contains("open"), "{body}");
+    }
+
+    #[actix_web::test]
+    async fn client_endpoint_returns_domains_only_own() {
+        let rig = rig_with(|cfg| {
+            cfg.clients[0].domains.push("alfa2.example".into());
+            cfg.public_status_url = Some("https://gate.example/".into());
+        });
+        let (status, _, body) = fetch!(rig, get("gate.example", "/api/client/slug-aaaaaaaa"));
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "domains": ["alfa.example", "alfa2.example"],
+                "page_url": "https://gate.example/slug-aaaaaaaa/"
+            })
+        );
+        assert!(!body.contains("beta.example") && !body.contains("slug-bbbbbbbb"), "{body}");
+
+        let rig = self::rig();
+        let (_, _, body) = fetch!(rig, get("gate.example", "/api/client/slug-bbbbbbbb"));
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["page_url"], "http://192.168.1.10/slug-bbbbbbbb/");
+        assert_eq!(json["domains"], serde_json::json!(["beta.example"]));
+        let (status, _, _) = fetch!(rig, get("gate.example", "/api/client/slug-unknown00"));
+        assert_eq!(status, 404);
+    }
+
+    #[actix_web::test]
+    async fn cors_allows_configured_origin_only() {
+        let rig = rig();
+        let origin = |value: &'static str| {
+            get("gate.example", "/api/status/slug-aaaaaaaa").insert_header((header::ORIGIN, value))
+        };
+        for allowed in [
+            "https://gate.example",
+            "https://alfa.example",
+            "http://alfa.example",
+            "https://www.beta.example",
+        ] {
+            let (status, headers, _) = fetch!(rig, origin(allowed));
+            assert_eq!(status, 200, "{allowed}");
+            assert_eq!(
+                headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(),
+                allowed,
+                "{allowed}"
+            );
+        }
+        for denied in ["https://evil.example", "https://notalfa.example", "https://alfa.example.evil.test", "null"] {
+            let (status, headers, _) = fetch!(rig, origin(denied));
+            assert_eq!(status, 200, "{denied}");
+            assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{denied}");
+        }
+        // No Origin header at all: a plain navigation still works.
+        let (status, headers, _) = fetch!(rig, get("gate.example", "/api/status/slug-aaaaaaaa"));
+        assert_eq!(status, 200);
+        assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
+}
