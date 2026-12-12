@@ -97,13 +97,23 @@ impl NextDns {
         failures
     }
 
-    /// Closed = the denylist entry is active. The entry has to exist already.
+    /// Closed = the denylist entry is active; a missing entry is created when closing.
     async fn apply_denylist(&self, domains: &[String], open: bool) -> Vec<String> {
         let mut failures = Vec::new();
         for domain in domains {
             let path = format!("/profiles/{}/denylist/{domain}", self.profile);
             let body = json!({"active": !open});
-            if let Err(e) = self.call(Method::PATCH, &path, Some(body)).await {
+            let result = match self.call(Method::PATCH, &path, Some(body)).await {
+                // Nothing to unblock when there is no entry; closing creates it.
+                Err(e) if is_not_found(&e) && open => Ok(None),
+                Err(e) if is_not_found(&e) => {
+                    let list = format!("/profiles/{}/denylist", self.profile);
+                    let entry = json!({"id": domain, "active": true});
+                    self.call(Method::POST, &list, Some(entry)).await
+                }
+                other => other,
+            };
+            if let Err(e) = result {
                 failures.push(format!("{domain}: {e:#}"));
             }
         }
@@ -170,11 +180,11 @@ impl NextDns {
 
         if let Some(errors) = parsed.as_ref().and_then(|body| body.get("errors")) {
             if !errors.is_null() && errors.as_array().is_none_or(|list| !list.is_empty()) {
-                bail!("HTTP {}: {}", status.as_u16(), self.error_codes(errors));
+                return Err(ApiError(status.as_u16(), Some(self.error_codes(errors))).into());
             }
         }
         if !status.is_success() {
-            bail!("HTTP {}", status.as_u16());
+            return Err(ApiError(status.as_u16(), None).into());
         }
         if parsed.is_none() && !text.trim().is_empty() {
             bail!("HTTP {}: response is not JSON", status.as_u16());
@@ -199,6 +209,25 @@ impl NextDns {
         }
         codes.chars().take(100).collect()
     }
+}
+
+/// HTTP status (and error codes) of a failed call, so callers can tell a 404 apart.
+#[derive(Debug)]
+struct ApiError(u16, Option<String>);
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.1 {
+            Some(codes) => write!(f, "HTTP {}: {codes}", self.0),
+            None => write!(f, "HTTP {}", self.0),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ApiError>().is_some_and(|e| e.0 == 404)
 }
 
 #[derive(Deserialize)]
@@ -385,6 +414,54 @@ mod tests {
             let client = pausing(&["a.example"]);
             dns(&server).apply(&client, open, gate()).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn denylist_close_creates_missing_entry() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/a.example"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"errors": [{"code": "notFound"}]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/profiles/abc123/denylist"))
+            .and(body_json(json!({"id": "a.example", "active": true})))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        dns(&server).apply(&pausing(&["a.example"]), false, gate()).await.unwrap();
+
+        // A failing create is a failure, and an errors body is one even on 200.
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"errors": [{"code": "invalid"}]})))
+            .mount(&server)
+            .await;
+        let error = dns(&server).apply(&pausing(&["a.example"]), false, gate()).await.unwrap_err();
+        assert!(format!("{error:#}").contains("a.example"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn denylist_open_missing_entry_is_ok() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
+        dns(&server).apply(&pausing(&["a.example"]), true, gate()).await.unwrap();
+        // Other failures still count.
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
+        assert!(dns(&server).apply(&pausing(&["a.example"]), true, gate()).await.is_err());
     }
 
     #[tokio::test]
