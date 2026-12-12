@@ -123,10 +123,10 @@ fn ca_command(args: &[String]) -> Result<ExitCode> {
 }
 
 /// `paygate tasker --slug SLUG --apps a,b [--config paygate.toml] [--out FILE]`: the Tasker
-/// project of variant C. The default output is deploy/tasker/Paygate.prj.xml.
+/// project of variant C. Without --out it writes deploy/tasker/Paygate.prj.xml, and only for paygate.example.toml.
 fn tasker_command(args: &[String]) -> Result<ExitCode> {
     let (mut slug, mut apps, mut config_path) = (None, None, "paygate.toml");
-    let mut out = std::path::PathBuf::from("deploy/tasker/Paygate.prj.xml");
+    let mut out = None;
     let mut rest = args;
     while let Some((flag, tail)) = rest.split_first() {
         let Some((value, tail)) = tail.split_first() else {
@@ -137,12 +137,13 @@ fn tasker_command(args: &[String]) -> Result<ExitCode> {
             "--slug" => slug = Some(value.as_str()),
             "--apps" => apps = Some(value.as_str()),
             "--config" => config_path = value.as_str(),
-            "--out" => out = std::path::PathBuf::from(value),
+            "--out" => out = Some(std::path::PathBuf::from(value)),
             _ => bail!(USAGE),
         }
     }
     let slug = slug.context("tasker needs --slug")?;
     let apps = apps.context("tasker needs --apps (comma-separated package names)")?;
+    let out = tasker_out(config_path, out)?;
     let config = config::Config::load(Path::new(config_path))?;
     let apps: Vec<String> = apps.split(',').map(str::to_string).collect();
     let xml = tasker::project_for_client(&config, slug, &apps)?;
@@ -152,6 +153,21 @@ fn tasker_command(args: &[String]) -> Result<ExitCode> {
     std::fs::write(&out, xml).with_context(|| format!("cannot write {}", out.display()))?;
     println!("tasker project written to {}", out.display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Where the Tasker project goes. `deploy/tasker/Paygate.prj.xml` is tracked and built from
+/// `paygate.example.toml`; a real configuration (real slug and domains) must not end up in it.
+fn tasker_out(config_path: &str, out: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    if let Some(out) = out {
+        return Ok(out);
+    }
+    let is_example = Path::new(config_path).file_name().is_some_and(|n| n == "paygate.example.toml");
+    ensure!(
+        is_example,
+        "refusing to write the project of {config_path} into the tracked sample \
+         deploy/tasker/Paygate.prj.xml; pass --out FILE (outside the repository)"
+    );
+    Ok(std::path::PathBuf::from("deploy/tasker/Paygate.prj.xml"))
 }
 
 /// Generates the site, starts the watcher in the background and serves HTTP.
@@ -291,6 +307,18 @@ mod tests {
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn tasker_default_output_is_only_for_the_example_config() {
+        use std::path::PathBuf;
+        let sample = PathBuf::from("deploy/tasker/Paygate.prj.xml");
+        assert_eq!(tasker_out("paygate.example.toml", None).unwrap(), sample);
+        assert_eq!(tasker_out("./some/dir/paygate.example.toml", None).unwrap(), sample);
+        let err = tasker_out("/etc/paygate/paygate.toml", None).unwrap_err().to_string();
+        assert!(err.contains("--out"), "{err}");
+        let own = PathBuf::from("/tmp/mine.xml");
+        assert_eq!(tasker_out("paygate.toml", Some(own.clone())).unwrap(), own);
     }
 
     #[test]

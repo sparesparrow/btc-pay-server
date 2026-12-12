@@ -29,7 +29,7 @@ paygate tasker --slug <slug> --apps com.google.android.youtube,com.google.androi
 
 - `--config` je skutečná konfigurace. `--out` ukazuje mimo repozitář.
 - Výchozí výstup `deploy/tasker/Paygate.prj.xml` je v repu jen vzor z `paygate.example.toml`
-  (testovací slug a adresa). Reálný export do repa necommituj.
+  (testovací slug a adresa). Reálný export do repa necommituj; bez `--out` příkaz s jinou konfigurací než `paygate.example.toml` selže.
 - Adresa brány: `public_status_url` (koncové `/` se odřízne), jinak `http://<gate_ip>`.
   IPv6 adresa se uvede v hranatých závorkách.
 - Názvy balíčků: `adb shell pm list packages | grep -i youtube`, nebo výběr v Taskeru v kontextu Application.
