@@ -75,12 +75,16 @@ fn serve(config: config::Config) -> Result<ExitCode> {
     let watcher = watcher::Watcher::new(cfg.clone(), chain, ledger.clone(), dns);
 
     actix_web::rt::System::new().block_on(async move {
-        // A failing or panicking watcher is logged and never takes the server down.
+        // A watcher that panics (or ends) must not leave a server that takes no payments:
+        // exit non-zero so that systemd restarts us and the start-up pass closes what is
+        // expired. Ordinary errors inside a tick are only logged by the watcher itself.
         let task = actix_web::rt::spawn(watcher.run());
         actix_web::rt::spawn(async move {
-            if let Err(e) = task.await {
-                log::error!("watcher stopped: {e}");
+            match task.await {
+                Ok(()) => log::error!("watcher stopped unexpectedly"),
+                Err(e) => log::error!("watcher stopped: {e}"),
             }
+            std::process::exit(1);
         });
 
         let (app_ledger, app_cfg) = (ledger.clone(), cfg.clone());
