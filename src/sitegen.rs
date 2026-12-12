@@ -77,6 +77,24 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
         write(out, &format!("{}/index.html", client.slug), &page)?;
         write(out, &format!("{}/qr.svg", client.slug), &svg)?;
     }
+    remove_stale_client_dirs(cfg, out)
+}
+
+/// A removed client must stop being published: delete directories of an earlier run (those
+/// holding nothing but the generated `index.html` and `qr.svg`) that no client owns any more.
+fn remove_stale_client_dirs(cfg: &Config, out: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(out).with_context(|| format!("cannot read {}", out.display()))? {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let generated = path.is_dir()
+            && path.join("index.html").is_file()
+            && path.join("qr.svg").is_file()
+            && std::fs::read_dir(&path)?.count() == 2;
+        if generated && !cfg.clients.iter().any(|c| c.slug == name) {
+            std::fs::remove_dir_all(&path)
+                .with_context(|| format!("cannot remove {}", path.display()))?;
+        }
+    }
     Ok(())
 }
 
@@ -211,6 +229,28 @@ mod tests {
         }
         // Running again over an existing site works.
         generate(&two(), &out).unwrap();
+    }
+
+    #[test]
+    fn removes_pages_of_clients_no_longer_configured() {
+        let (_dir, out) = built(&two());
+        // Something that is not a generated client directory stays.
+        fs::create_dir_all(out.join("assets")).unwrap();
+        fs::write(out.join("assets/index.html"), "mine").unwrap();
+        fs::create_dir_all(out.join("slug-cccccccc")).unwrap();
+        fs::write(out.join("slug-cccccccc/notes.txt"), "mine").unwrap();
+        // A client directory of an earlier run.
+        fs::create_dir_all(out.join("slug-gone-0000")).unwrap();
+        fs::write(out.join("slug-gone-0000/index.html"), "OLD").unwrap();
+        fs::write(out.join("slug-gone-0000/qr.svg"), "OLD").unwrap();
+
+        let one = config(vec![client("slug-aaaaaaaa", "Alfa", ADDR_A, "alfa.example")]);
+        generate(&one, &out).unwrap();
+        assert!(out.join("slug-aaaaaaaa/index.html").is_file());
+        assert!(!out.join("slug-bbbbbbbb").exists(), "removed client still published");
+        assert!(!out.join("slug-gone-0000").exists());
+        assert!(out.join("assets/index.html").is_file());
+        assert!(out.join("slug-cccccccc/notes.txt").is_file());
     }
 
     #[test]
