@@ -1,0 +1,8 @@
+[Unit]
+Description=NextDNS log digest (read-only)
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/secrets/paygate.env
+ExecStart=/usr/bin/python3 %h/.local/share/nextdns-watch/nextdns_watch.py
+UMask=0077

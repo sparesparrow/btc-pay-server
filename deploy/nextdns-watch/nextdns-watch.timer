@@ -1,0 +1,10 @@
+[Unit]
+Description=NextDNS log digest every 11 minutes
+
+[Timer]
+OnActiveSec=10s
+OnUnitActiveSec=11min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
