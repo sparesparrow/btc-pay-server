@@ -311,8 +311,17 @@ mod tests {
 
         /// A fresh process over the same database.
         fn start(&self) -> (Watcher, Arc<Ledger>) {
+            self.start_with(|dns| dns)
+        }
+
+        fn start_with(&self, tune: impl FnOnce(NextDns) -> NextDns) -> (Watcher, Arc<Ledger>) {
             let ledger = Arc::new(Ledger::open(&self.dir.path().join("paygate.db")).unwrap());
-            let nextdns = NextDns::new("test-key".into(), "abc123".into(), self.server.uri(), self.cfg.nextdns.dry_run);
+            let nextdns = tune(NextDns::new(
+                "test-key".into(),
+                "abc123".into(),
+                self.server.uri(),
+                self.cfg.nextdns.dry_run,
+            ));
             let watcher = Watcher::new(
                 Arc::new(self.cfg.clone()),
                 self.chain.clone(),
@@ -467,6 +476,29 @@ mod tests {
         let report = watcher.tick(at(0)).await;
         assert!(report.opened.is_empty());
         assert!(report.errors[0].contains("a.example"), "{:?}", report.errors);
+        assert!(!window(&ledger).applied);
+
+        let report = watcher.tick(at(1)).await;
+        assert_eq!(report.opened, [SLUG]);
+        assert!(window(&ledger).applied);
+    }
+
+    #[tokio::test]
+    async fn retries_after_nextdns_timeout() {
+        let rig = Rig::new(vec![paused()]).await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_millis(600)))
+            .up_to_n_times(1)
+            .mount(&rig.server)
+            .await;
+        rig.accept_all().await;
+        rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
+        let (watcher, ledger) =
+            rig.start_with(|dns| dns.with_timeout(Duration::from_millis(100)));
+
+        let report = watcher.tick(at(0)).await;
+        assert!(report.opened.is_empty());
+        assert!(!report.errors.is_empty());
         assert!(!window(&ledger).applied);
 
         let report = watcher.tick(at(1)).await;

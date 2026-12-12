@@ -31,13 +31,15 @@ impl NextDns {
             profile,
             base_url: base_url.trim_end_matches('/').to_string(),
             dry_run,
-            // A redirect would carry the key header to another host.
-            http: reqwest::Client::builder()
-                .timeout(HTTP_TIMEOUT)
-                .redirect(redirect::Policy::none())
-                .build()
-                .expect("TLS backend of the HTTP client"),
+            http: http_client(HTTP_TIMEOUT),
         }
+    }
+
+    /// Replaces the request timeout (tests use a short one).
+    #[cfg(test)]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> NextDns {
+        self.http = http_client(timeout);
+        self
     }
 
     /// Makes NextDNS match the window. Idempotent; tries every domain and
@@ -217,6 +219,15 @@ impl NextDns {
         }
         codes.chars().take(100).collect()
     }
+}
+
+fn http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        // A redirect would carry the key header to another host.
+        .redirect(redirect::Policy::none())
+        .build()
+        .expect("TLS backend of the HTTP client")
 }
 
 /// HTTP status (and error codes) of a failed call, so callers can tell a 404 apart.
