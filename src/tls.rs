@@ -223,7 +223,7 @@ pub fn server_config(resolver: Arc<Resolver>) -> Result<rustls::ServerConfig> {
 }
 
 /// The https configuration, or `None` (with a warning) when port 443 should stay off.
-pub fn load_server_config(dir: &Path, domains: &[String]) -> Option<Arc<rustls::ServerConfig>> {
+pub fn load_server_config(dir: &Path, domains: &[String]) -> Option<rustls::ServerConfig> {
     if !dir.join(ca::CERT_FILE).exists()
         || !dir.join(ca::INT_CERT_FILE).exists()
         || !dir.join(ca::INT_KEY_FILE).exists()
@@ -238,7 +238,7 @@ pub fn load_server_config(dir: &Path, domains: &[String]) -> Option<Arc<rustls::
         return None;
     }
     match Resolver::new(dir, domains.to_vec()).and_then(|r| server_config(Arc::new(r))) {
-        Ok(config) => Some(Arc::new(config)),
+        Ok(config) => Some(config),
         Err(e) => {
             warn!("https on port 443 is off: {e:#}");
             None

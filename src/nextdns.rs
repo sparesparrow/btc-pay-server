@@ -1,7 +1,7 @@
 //! NextDNS API client: a closed window rewrites the client's domains to the gate.
 //! The API key goes only into the request header, never into errors or logs.
 
-use crate::config::{normalize_domain, Client, Config, Mode};
+use crate::config::{covers, normalize_domain, Client, Config, Mode};
 use crate::ledger::Ledger;
 use anyhow::{anyhow, bail, Context, Result};
 use log::{info, warn};
@@ -265,16 +265,11 @@ impl NextDns {
         Ok(())
     }
 
-    /// `(id, name, role)` of every profile the key can see.
-    pub async fn profiles(&self) -> Result<Vec<(String, String, String)>> {
-        let profiles: Vec<Profile> = self
-            .list("/profiles")
+    /// Every profile the key can see.
+    pub async fn profiles(&self) -> Result<Vec<Profile>> {
+        self.list("/profiles")
             .await
-            .context("cannot list NextDNS profiles")?;
-        Ok(profiles
-            .into_iter()
-            .map(|p| (p.id, p.name, p.role))
-            .collect())
+            .context("cannot list NextDNS profiles")
     }
 
     /// Settings that would break the gate: a gate domain on the denylist (NextDNS
@@ -299,11 +294,9 @@ impl NextDns {
         let mut warnings = Vec::new();
         for client in cfg.clients.iter().filter(|c| c.mode == Mode::RewriteToGate) {
             for domain in &client.domains {
-                let related = denylist.iter().find(|entry| {
-                    domain == *entry
-                        || domain.ends_with(&format!(".{entry}"))
-                        || entry.ends_with(&format!(".{domain}"))
-                });
+                let related = denylist
+                    .iter()
+                    .find(|entry| covers(entry, domain) || covers(domain, entry));
                 if let Some(entry) = related {
                     warnings.push(format!(
                         "{domain} is rewritten to the gate, but the denylist has {entry}; remove it from the denylist"
@@ -441,22 +434,22 @@ impl Rewrite {
     }
 }
 
-#[derive(Deserialize)]
-struct Profile {
-    id: String,
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+pub struct Profile {
+    pub id: String,
     #[serde(default)]
-    name: String,
+    pub name: String,
     #[serde(default)]
-    role: String,
+    pub role: String,
 }
 
 /// Why the key's reach is wider or weaker than it should be; empty when fine.
-pub fn scope_warnings(profiles: &[(String, String, String)], wanted: &str) -> Vec<String> {
+pub fn scope_warnings(profiles: &[Profile], wanted: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     let others: Vec<&str> = profiles
         .iter()
-        .filter(|(id, _, _)| id != wanted)
-        .map(|(id, _, _)| id.as_str())
+        .filter(|p| p.id != wanted)
+        .map(|p| p.id.as_str())
         .collect();
     if !others.is_empty() {
         warnings.push(format!(
@@ -464,9 +457,9 @@ pub fn scope_warnings(profiles: &[(String, String, String)], wanted: &str) -> Ve
             others.join(", ")
         ));
     }
-    match profiles.iter().find(|(id, _, _)| id == wanted) {
+    match profiles.iter().find(|p| p.id == wanted) {
         None => warnings.push(format!("the API key does not see profile {wanted}")),
-        Some((_, _, role)) if role != "owner" && role != "editor" => warnings.push(format!(
+        Some(Profile { role, .. }) if role != "owner" && role != "editor" => warnings.push(format!(
             "role on profile {wanted} is {role:?}, not owner or editor"
         )),
         Some(_) => {}
@@ -1009,12 +1002,13 @@ mod tests {
             .mount(&server)
             .await;
         let profiles = dns(&server).profiles().await.unwrap();
-        assert_eq!(profiles, [("abc123".into(), "Home".into(), "editor".into())]);
+        let home = Profile { id: "abc123".into(), name: "Home".into(), role: "editor".into() };
+        assert_eq!(profiles, [home]);
     }
 
     #[test]
     fn scope_warnings_for_wide_or_weak_keys() {
-        let p = |id: &str, role: &str| (id.to_string(), "n".to_string(), role.to_string());
+        let p = |id: &str, role: &str| Profile { id: id.into(), name: "n".into(), role: role.into() };
         assert!(scope_warnings(&[p("abc123", "editor")], "abc123").is_empty());
         assert!(scope_warnings(&[p("abc123", "owner")], "abc123").is_empty());
         let wide = scope_warnings(&[p("abc123", "owner"), p("zzz999", "owner")], "abc123");

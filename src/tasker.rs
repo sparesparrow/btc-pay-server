@@ -6,7 +6,8 @@
 //! against a real Tasker export and may not import; the manual build in
 //! deploy/tasker/README.md is the reliable path.
 
-use crate::config::{Client, Config};
+use crate::config::Config;
+use crate::sitegen::escape;
 use anyhow::{bail, Context, Result};
 
 const PAYMENT_TEXT: &str = "Zaplať a odemkni";
@@ -36,7 +37,7 @@ pub fn project_xml(status_url: &str, page_url: &str, apps: &[String]) -> Result<
     xml.push_str("    <id>1</id>\n    <nme>Paygate</nme>\n    <pri>0</pri>\n    <mid0>1</mid0>\n");
     xml.push_str("    <Context sr=\"con0\" name=\"Application\">\n");
     for app in &apps {
-        xml.push_str(&format!("      <App>{}</App>\n", xml_escape(app)));
+        xml.push_str(&format!("      <App>{}</App>\n", escape(app)));
     }
     xml.push_str("    </Context>\n  </Profile>\n");
     xml.push_str("  <Task sr=\"task1\">\n    <id>1</id>\n    <nme>Paygate</nme>\n    <pri>0</pri>\n");
@@ -53,11 +54,9 @@ pub fn project_xml(status_url: &str, page_url: &str, apps: &[String]) -> Result<
 /// Status and page URLs of a client, built like `/api/client/{slug}` builds `page_url`.
 /// An IPv6 gate address is bracketed, as a URL needs.
 pub fn client_urls(config: &Config, slug: &str) -> Result<(String, String)> {
-    let client = find_client(config, slug)?;
-    Ok((
-        format!("{}/api/status/{}", config.status_base(), client.slug),
-        config.page_url(&client.slug),
-    ))
+    // The error names neither the other clients nor their slugs.
+    let client = config.client(slug).context("no client has this slug")?;
+    Ok((config.status_url(&client.slug), config.page_url(&client.slug)))
 }
 
 /// The project for one client's slug and the given apps.
@@ -66,21 +65,12 @@ pub fn project_for_client(config: &Config, slug: &str, apps: &[String]) -> Resul
     project_xml(&status_url, &page_url, apps)
 }
 
-fn find_client<'a>(config: &'a Config, slug: &str) -> Result<&'a Client> {
-    // The error names neither the other clients nor their slugs.
-    config
-        .clients
-        .iter()
-        .find(|client| client.slug == slug)
-        .context("no client has this slug")
-}
-
 fn action(sr: &str, name: &str, args: &[&str]) -> String {
-    let mut out = format!("    <Action sr=\"{sr}\" name=\"{}\">\n", xml_escape(name));
+    let mut out = format!("    <Action sr=\"{sr}\" name=\"{}\">\n", escape(name));
     for (index, arg) in args.iter().enumerate() {
         out.push_str(&format!(
             "      <Str sr=\"arg{index}\">{}</Str>\n",
-            xml_escape(arg)
+            escape(arg)
         ));
     }
     out.push_str("    </Action>\n");
@@ -92,22 +82,6 @@ fn ensure_printable(value: &str) -> Result<()> {
         bail!("tasker: a value contains a control character");
     }
     Ok(())
-}
-
-/// Escapes the five XML special characters; all other text is written as it is.
-fn xml_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

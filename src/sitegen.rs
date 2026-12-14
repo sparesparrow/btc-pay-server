@@ -29,7 +29,7 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
     write(out, "404.html", &render(NOT_FOUND_HTML, &[("STYLE", style.clone())]))?;
 
     for client in &cfg.clients {
-        let uri = bip21(&client.address, None, "");
+        let uri = bip21(&client.address);
         let code = QrCode::new(uri.as_bytes())
             .with_context(|| format!("QR code of client {}", client.label))?;
         let svg = code
@@ -43,7 +43,7 @@ pub fn generate(cfg: &Config, out: &Path) -> Result<()> {
         let status_url = cfg
             .public_status_url
             .as_deref()
-            .map(|url| format!("{}/api/status/{}", url.trim_end_matches('/'), client.slug))
+            .map(|_| cfg.status_url(&client.slug))
             .unwrap_or_default();
         let status_origin = cfg
             .public_status_url
@@ -113,7 +113,7 @@ fn remove_stale_client_dirs(cfg: &Config, out: &Path) -> Result<()> {
             && path.join("index.html").is_file()
             && path.join("qr.svg").is_file()
             && std::fs::read_dir(&path)?.count() == 2;
-        if generated && !cfg.clients.iter().any(|c| c.slug == name) {
+        if generated && cfg.client(name).is_none() {
             std::fs::remove_dir_all(&path)
                 .with_context(|| format!("cannot remove {}", path.display()))?;
         }
@@ -161,7 +161,8 @@ fn render(template: &str, values: &[(&str, String)]) -> String {
     out
 }
 
-fn escape(text: &str) -> String {
+/// Escapes the five HTML/XML special characters.
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -176,7 +177,7 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn write(out: &Path, relative: &str, content: &str) -> Result<()> {
+pub(crate) fn write(out: &Path, relative: &str, content: &str) -> Result<()> {
     let path = out.join(relative);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -293,7 +294,7 @@ mod tests {
         let (_dir, out) = built(&two());
         let page = read(&out, "slug-bbbbbbbb/index.html");
         assert!(page.contains(ADDR_B));
-        assert!(page.contains(&format!("href=\"{}\"", bip21(ADDR_B, None, ""))));
+        assert!(page.contains(&format!("href=\"{}\"", bip21(ADDR_B))));
         assert!(page.contains("Beta"));
         assert!(page.contains("1000 sats = 1 hodina, minimum 500 sats"));
         assert!(page.contains("Okno se otevře po zachycení platby, obvykle do minuty."));

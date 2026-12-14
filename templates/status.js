@@ -43,6 +43,12 @@
       .then(function (s) { show(!!s.open, s.open_until, s.applied); })
       .catch(hide);
   }
-  poll();
-  setInterval(poll, 15000);
+  // A page left in a background tab does not poll; it catches up when shown again.
+  var timer = null;
+  function start() { if (!timer) { poll(); timer = setInterval(poll, 15000); } }
+  function stop() { clearInterval(timer); timer = null; }
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) { stop(); } else { start(); }
+  });
+  start();
 })();

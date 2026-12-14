@@ -1,7 +1,7 @@
 //! Watch-only on-chain helpers: network names, BIP21 payment URIs and the
 //! incoming payments of an address. The server only ever sees public addresses.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bitcoin::Network;
 use log::warn;
 use serde::Deserialize;
@@ -128,9 +128,8 @@ impl Esplora {
                 spends,
             });
         }
-        let confirmed = page_confirmed;
-        if page_may_hide_payments(confirmed, incoming.len()) {
-            warn!("{address}: {confirmed} confirmed transactions and no payment on the first Esplora page; later payments may be missed");
+        if page_may_hide_payments(page_confirmed, incoming.len()) {
+            warn!("{address}: {page_confirmed} confirmed transactions and no payment on the first Esplora page; later payments may be missed");
         }
         Ok(incoming)
     }
@@ -188,45 +187,15 @@ struct TxStatus {
 }
 
 pub fn parse_network(s: &str) -> Result<Network> {
-    Ok(match s {
-        "bitcoin" | "mainnet" => Network::Bitcoin,
-        "testnet" => Network::Testnet,
-        "testnet4" => Network::Testnet4,
-        "signet" => Network::Signet,
-        "regtest" => Network::Regtest,
-        other => bail!("unknown network {other}"),
-    })
-}
-
-/// `bitcoin:` URI; `amount` is in BTC and omitted when `sats` is `None`.
-pub fn bip21(addr: &str, sats: Option<u64>, label: &str) -> String {
-    let mut params = Vec::new();
-    if let Some(sats) = sats {
-        let btc = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
-        let btc = btc.trim_end_matches('0').trim_end_matches('.');
-        params.push(format!("amount={btc}"));
-    }
-    if !label.is_empty() {
-        params.push(format!("label={}", percent_encode(label)));
-    }
-    if params.is_empty() {
-        format!("bitcoin:{addr}")
-    } else {
-        format!("bitcoin:{addr}?{}", params.join("&"))
+    match s {
+        "mainnet" => Ok(Network::Bitcoin),
+        other => other.parse().map_err(|_| anyhow!("unknown network {other}")),
     }
 }
 
-/// RFC 3986: everything but unreserved characters, byte by byte of the UTF-8.
-fn percent_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+/// `bitcoin:` URI of an address, without amount or label.
+pub fn bip21(addr: &str) -> String {
+    format!("bitcoin:{addr}")
 }
 
 #[cfg(test)]
@@ -341,20 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn bip21_formats_amount() {
-        assert_eq!(
-            bip21("bc1x", Some(2_100), "15 min"),
-            "bitcoin:bc1x?amount=0.000021&label=15%20min"
-        );
-        assert_eq!(
-            bip21("bc1x", Some(100_000_000), "a"),
-            "bitcoin:bc1x?amount=1&label=a"
-        );
-    }
-
-    #[test]
-    fn bip21_without_amount_encodes_utf8_label() {
-        assert_eq!(bip21("bc1x", None, "Čaj"), "bitcoin:bc1x?label=%C4%8Caj");
-        assert_eq!(bip21("bc1x", None, ""), "bitcoin:bc1x");
+    fn bip21_is_a_bitcoin_uri() {
+        assert_eq!(bip21("bc1x"), "bitcoin:bc1x");
     }
 }

@@ -1,5 +1,6 @@
 // Run: NODE_PATH=/tmp/pw/node_modules xvfb-run -a node tests/extension.spec.js
-// (or --headless=new via PAYGATE_HEADLESS=1). Plain node script, no test runner.
+// (or --headless=new via PAYGATE_HEADLESS=1; CHROMIUM=/path picks the browser,
+// default /usr/bin/chromium). Plain node script, no test runner.
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const os = require('node:os');
@@ -49,7 +50,7 @@ async function main() {
   ];
   if (process.env.PAYGATE_HEADLESS) args.push('--headless=new');
   const ctx = await chromium.launchPersistentContext(profile, {
-    executablePath: '/usr/bin/chromium',
+    executablePath: process.env.CHROMIUM || '/usr/bin/chromium',
     headless: false,
     args,
   });
