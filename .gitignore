@@ -6,3 +6,9 @@ ca.key
 *.key
 ca/
 site/
+*.db-journal
+*.db-wal
+*.db-shm
+ui/node_modules/
+ui/dist/
+ui/bundle.html

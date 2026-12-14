@@ -150,6 +150,42 @@ impl Ledger {
         Ok(end)
     }
 
+    /// True once the client has a window row (after `baseline` or a credited payment).
+    pub fn is_known(&self, slug: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM windows WHERE slug = ?1)",
+            [slug],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// First sight of a client: books every visible transaction with 0 minutes, so that
+    /// history (a reused address, a lost database) is never credited. Keeps an existing window.
+    pub fn baseline(&self, slug: &str, incoming: &[Incoming], now: DateTime<Utc>) -> Result<()> {
+        let mut conn = self.conn();
+        let db = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        db.execute("INSERT OR IGNORE INTO windows (slug, open_until) VALUES (?1, NULL)", [slug])?;
+        for inc in incoming {
+            db.execute(
+                "INSERT OR IGNORE INTO payments (slug, txid, sats, minutes, at) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![
+                    slug,
+                    inc.txid,
+                    i64::try_from(inc.sats).context("amount out of range")?,
+                    now.timestamp()
+                ],
+            )?;
+            for outpoint in &inc.spends {
+                db.execute(
+                    "INSERT OR IGNORE INTO spent (slug, outpoint) VALUES (?1, ?2)",
+                    params![slug, outpoint],
+                )?;
+            }
+        }
+        db.commit()?;
+        Ok(())
+    }
+
     pub fn windows(&self) -> Result<Vec<WindowRow>> {
         let conn = self.conn();
         let mut query =
@@ -368,6 +404,22 @@ mod tests {
         // Booked: the same txid cannot be credited later.
         assert_eq!(ledger.record_payment(SLUG, &inc, 60, at(1)).unwrap(), None);
         assert!(ledger.windows().unwrap().is_empty());
+    }
+
+    #[test]
+    fn baseline_marks_known_and_never_credits_history() {
+        let (_dir, ledger) = ledger();
+        assert!(!ledger.is_known(SLUG).unwrap());
+        ledger.baseline(SLUG, &[tx("old", &["o:0"])], at(0)).unwrap();
+        assert!(ledger.is_known(SLUG).unwrap());
+        assert_eq!(ledger.status(SLUG, at(1)).unwrap().open_until, None);
+        assert_eq!(ledger.record_payment(SLUG, &tx("old", &[]), 60, at(1)).unwrap(), None);
+        // A replacement of the old transaction is not credited either.
+        assert_eq!(ledger.record_payment(SLUG, &tx("rbf", &["o:0"]), 60, at(1)).unwrap(), None);
+        // A baseline again keeps a running window.
+        ledger.record_payment(SLUG, &tx("new", &[]), 60, at(2)).unwrap();
+        ledger.baseline(SLUG, &[], at(3)).unwrap();
+        assert_eq!(ledger.status(SLUG, at(3)).unwrap().open_until, Some(at(62)));
     }
 
     #[test]

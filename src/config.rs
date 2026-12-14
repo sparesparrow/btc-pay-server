@@ -18,7 +18,7 @@ pub struct Config {
     #[serde(default = "default_db_path")]
     pub db_path: PathBuf,
     /// Directory with `ca.crt`, `int.crt` and `int.key` for https on port 443 (optional).
-    #[serde(default = "default_tls_dir")]
+    #[serde(default = "default_tls_dir", alias = "ca_dir")]
     pub tls_dir: PathBuf,
     #[serde(default)]
     pub public_status_url: Option<String>,
@@ -58,14 +58,50 @@ impl Default for ChainConfig {
 
 /// The API key is deliberately not here: it comes only from `NEXTDNS_API_KEY`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawNextDns")]
 pub struct NextDnsConfig {
-    #[serde(default = "default_profile")]
     pub profile: String,
-    #[serde(default)]
     pub dry_run: bool,
-    /// LAN or Tailscale IP of the gate; closed domains are rewritten to it.
-    pub gate_ip: IpAddr,
+    /// LAN and/or Tailscale IPs of the gate; a closed domain is rewritten to each of them.
+    /// At least one, no duplicates; the first is the primary one (page and status URLs).
+    pub gate_ips: Vec<IpAddr>,
+}
+
+impl NextDnsConfig {
+    pub fn primary_gate_ip(&self) -> IpAddr {
+        self.gate_ips[0]
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNextDns {
+    #[serde(default = "default_profile")]
+    profile: String,
+    #[serde(default)]
+    dry_run: bool,
+    /// Legacy single address, the same as `gate_ips = [x]`.
+    gate_ip: Option<IpAddr>,
+    gate_ips: Option<Vec<IpAddr>>,
+}
+
+impl TryFrom<RawNextDns> for NextDnsConfig {
+    type Error = String;
+    fn try_from(raw: RawNextDns) -> Result<Self, String> {
+        let gate_ips = match (raw.gate_ip, raw.gate_ips) {
+            (Some(_), Some(_)) => return Err("set either gate_ip or gate_ips, not both".into()),
+            (Some(ip), None) => vec![ip],
+            (None, Some(ips)) => ips,
+            (None, None) => return Err("nextdns.gate_ips is required".into()),
+        };
+        if gate_ips.is_empty() {
+            return Err("nextdns.gate_ips must contain at least one address".into());
+        }
+        if let Some(ip) = gate_ips.iter().enumerate().find_map(|(i, ip)| gate_ips[..i].contains(ip).then_some(ip)) {
+            return Err(format!("duplicate gate IP {ip}"));
+        }
+        Ok(NextDnsConfig { profile: raw.profile, dry_run: raw.dry_run, gate_ips })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -215,7 +251,7 @@ impl Config {
     pub fn status_base(&self) -> String {
         match &self.public_status_url {
             Some(url) => url.trim_end_matches('/').to_string(),
-            None => match self.nextdns.gate_ip {
+            None => match self.nextdns.primary_gate_ip() {
                 IpAddr::V4(ip) => format!("http://{ip}"),
                 IpAddr::V6(ip) => format!("http://[{ip}]"),
             },
@@ -541,12 +577,37 @@ mod tests {
     }
 
     #[test]
+    fn gate_ips_list_with_primary_first() {
+        let text = base().replace(
+            "gate_ip = \"192.168.1.10\"",
+            "gate_ips = [\"192.168.1.10\", \"100.64.0.7\"]",
+        );
+        let cfg = load_str(&text).unwrap();
+        assert_eq!(cfg.nextdns.gate_ips.len(), 2);
+        assert_eq!(cfg.nextdns.primary_gate_ip().to_string(), "192.168.1.10");
+        assert_eq!(cfg.status_base(), "http://192.168.1.10");
+    }
+
+    #[test]
+    fn gate_ips_rejects_both_empty_and_duplicates() {
+        let with = |line: &str| base().replace("gate_ip = \"192.168.1.10\"", line);
+        for bad in [
+            "gate_ip = \"192.168.1.10\"\ngate_ips = [\"100.64.0.7\"]",
+            "gate_ips = []",
+            "gate_ips = [\"192.168.1.10\", \"192.168.1.10\"]",
+            "dry_run = true",
+        ] {
+            assert!(load_str(&with(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn loads_example_config() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("paygate.example.toml");
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.clients.len(), 1);
         assert_eq!(cfg.nextdns.profile, "e5837e");
-        assert_eq!(cfg.nextdns.gate_ip, "192.168.1.10".parse::<IpAddr>().unwrap());
+        assert_eq!(cfg.nextdns.gate_ips, ["192.168.1.10".parse::<IpAddr>().unwrap()]);
         let c = &cfg.clients[0];
         assert_eq!(c.label, "Test");
         assert_eq!(c.address, ADDR_A);

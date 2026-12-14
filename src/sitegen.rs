@@ -223,7 +223,7 @@ mod tests {
             nextdns: NextDnsConfig {
                 profile: "abc123".into(),
                 dry_run: false,
-                gate_ip: "192.168.1.10".parse().unwrap(),
+                gate_ips: vec!["192.168.1.10".parse().unwrap()],
             },
             clients,
         }

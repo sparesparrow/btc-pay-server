@@ -18,8 +18,9 @@ poll_seconds = 30
 [nextdns]
 profile = "e5837e"
 dry_run = false
-# LAN or Tailscale IP of the gate.
-gate_ip = "192.168.1.10"
+# LAN and/or Tailscale IPs of the gate; every closed domain is rewritten to each.
+# The first one builds the page and status URLs. `gate_ip = "…"` still works for one.
+gate_ips = ["192.168.1.10"]
 
 [[clients]]
 # Random URL token: openssl rand -hex 8

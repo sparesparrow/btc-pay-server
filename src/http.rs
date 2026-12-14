@@ -226,7 +226,7 @@ mod tests {
             nextdns: NextDnsConfig {
                 profile: "abc123".into(),
                 dry_run: false,
-                gate_ip: "192.168.1.10".parse().unwrap(),
+                gate_ips: vec!["192.168.1.10".parse().unwrap()],
             },
             clients: vec![
                 client("slug-aaaaaaaa", ADDR_A, "alfa.example"),
@@ -433,7 +433,7 @@ mod tests {
 
     #[actix_web::test]
     async fn client_endpoint_brackets_an_ipv6_gate_address() {
-        let rig = rig_with(|cfg| cfg.nextdns.gate_ip = "fd00::1".parse().unwrap());
+        let rig = rig_with(|cfg| cfg.nextdns.gate_ips = vec!["fd00::1".parse().unwrap()]);
         let (_, _, body) = fetch!(rig, get("gate.example", "/api/client/slug-aaaaaaaa"));
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["page_url"], "http://[fd00::1]/slug-aaaaaaaa/");

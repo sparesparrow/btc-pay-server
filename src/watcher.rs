@@ -41,17 +41,28 @@ pub struct Watcher {
 }
 
 impl Watcher {
+    /// For a long-running process. A dry run, or a crash during an apply, may have left
+    /// `applied` set while NextDNS differs; applying again is idempotent.
     pub fn new(
         cfg: Arc<Config>,
         chain: Arc<dyn ChainSource>,
         ledger: Arc<Ledger>,
         nextdns: Arc<NextDns>,
     ) -> Watcher {
-        // A dry run, or a crash during an apply, may have left `applied` set
-        // while NextDNS differs; applying again is idempotent.
         if let Err(e) = ledger.reset_applied() {
             warn!("cannot reset applied flags: {e:#}");
         }
+        Self::resume(cfg, chain, ledger, nextdns)
+    }
+
+    /// For one scheduled pass (`paygate tick`): every run is a new process, so `applied`
+    /// is trusted; resetting it would reopen, and notify, every open window each run.
+    pub fn resume(
+        cfg: Arc<Config>,
+        chain: Arc<dyn ChainSource>,
+        ledger: Arc<Ledger>,
+        nextdns: Arc<NextDns>,
+    ) -> Watcher {
         Watcher {
             cfg,
             chain,
@@ -209,8 +220,7 @@ impl Watcher {
         until: DateTime<Utc>,
         report: &mut TickReport,
     ) -> Result<()> {
-        let gate_ip = self.cfg.nextdns.gate_ip;
-        self.nextdns.apply(client, true, gate_ip).await?;
+        self.nextdns.apply(client, true, &self.cfg.nextdns.gate_ips).await?;
         self.ledger.set_applied(&client.slug, true)?;
         report.opened.push(client.slug.clone());
         if let Some(url) = &client.webhook {
@@ -227,8 +237,7 @@ impl Watcher {
     ) -> Result<()> {
         // Cleared first: after a partial close, a new payment has to reopen.
         self.ledger.set_applied(&client.slug, false)?;
-        let gate_ip = self.cfg.nextdns.gate_ip;
-        self.nextdns.apply(client, false, gate_ip).await?;
+        self.nextdns.apply(client, false, &self.cfg.nextdns.gate_ips).await?;
         // `false` means extended meanwhile; not applied, so the next tick reopens.
         if self.ledger.close_if_expired(&client.slug, now)? {
             report.closed.push(client.slug.clone());
@@ -348,7 +357,7 @@ mod tests {
                     nextdns: NextDnsConfig {
                         profile: "abc123".into(),
                         dry_run: false,
-                        gate_ip: "192.168.1.10".parse().unwrap(),
+                        gate_ips: vec!["192.168.1.10".parse().unwrap()],
                     },
                     clients,
                 },

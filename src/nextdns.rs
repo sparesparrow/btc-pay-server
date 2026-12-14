@@ -56,7 +56,7 @@ impl NextDns {
 
     /// Makes NextDNS match the window. Idempotent; tries every domain and
     /// reports all failures in one error. `dry_run` only logs.
-    pub async fn apply(&self, client: &Client, open: bool, gate_ip: IpAddr) -> Result<()> {
+    pub async fn apply(&self, client: &Client, open: bool, gate_ips: &[IpAddr]) -> Result<()> {
         let action = if open { "open" } else { "close" };
         if self.dry_run {
             for domain in &client.domains {
@@ -65,7 +65,7 @@ impl NextDns {
             return Ok(());
         }
         let failures = match client.mode {
-            Mode::RewriteToGate => self.apply_rewrites(&client.slug, &client.domains, open, gate_ip).await,
+            Mode::RewriteToGate => self.apply_rewrites(&client.slug, &client.domains, open, gate_ips).await,
             Mode::DenylistPause => self.apply_denylist(&client.domains, open).await,
         };
         if !failures.is_empty() {
@@ -74,13 +74,13 @@ impl NextDns {
         Ok(())
     }
 
-    /// Closed = a rewrite to the gate exists. Returns one line per failure.
+    /// Closed = a rewrite to every gate IP exists. Returns one line per failure.
     async fn apply_rewrites(
         &self,
         slug: &str,
         domains: &[String],
         open: bool,
-        gate_ip: IpAddr,
+        gate_ips: &[IpAddr],
     ) -> Vec<String> {
         let path = format!("/profiles/{}/rewrites", self.profile);
         let rewrites: Vec<Rewrite> = match self.list(&path).await {
@@ -89,6 +89,7 @@ impl NextDns {
         };
         let tracked = self.tracked(slug);
         let is_tracked = |domain: &str, id: &str| tracked.iter().any(|(d, i)| d == domain && i == id);
+        let to_gate = |r: &Rewrite| gate_ips.iter().any(|ip| r.points_to(*ip));
         // Plain loops: a lazy iterator held across `.await` makes the future unspawnable.
         let mut failures = Vec::new();
         for domain in domains {
@@ -96,48 +97,52 @@ impl NextDns {
                 .iter()
                 .filter(|r| normalize_domain(&r.name) == *domain)
                 .collect();
+            // Ours: created here (whatever it points to now), or, for rewrites from
+            // before the ledger kept track, pointing to a gate IP.
+            let (ours, foreign): (Vec<&Rewrite>, Vec<&Rewrite>) = same_name
+                .into_iter()
+                .partition(|r| is_tracked(domain, &r.id) || to_gate(r));
             if open {
-                let mut foreign = None;
-                for rewrite in same_name {
-                    // Ours: created here (whatever it points to now), or, for rewrites
-                    // from before the ledger kept track, pointing to the gate.
-                    if !is_tracked(domain, &rewrite.id) && !rewrite.points_to(gate_ip) {
-                        foreign.get_or_insert(rewrite);
-                        continue;
-                    }
+                for rewrite in ours {
                     let target = format!("{path}/{}", rewrite.id);
                     match self.call(Method::DELETE, &target, None).await {
                         Ok(_) => self.forget(&rewrite.id),
                         Err(e) => failures.push(format!("{domain}: {e:#}")),
                     }
                 }
-                if let Some(rewrite) = foreign {
+                if let Some(rewrite) = foreign.first() {
                     failures.push(format!(
                         "{domain}: rewrite to {} is not ours, domain stays redirected",
                         rewrite.content
                     ));
                 }
-            } else if same_name.is_empty() {
-                let body = json!({"name": domain, "content": gate_ip.to_string()});
+                continue;
+            }
+            if !foreign.is_empty() {
+                warn!("{domain} has a rewrite to another target, the gate page is not shown");
+                continue;
+            }
+            for ip in gate_ips {
+                if let Some(good) = ours.iter().find(|r| r.points_to(*ip)) {
+                    // Created before the ledger existed: adopt it.
+                    if !is_tracked(domain, &good.id) {
+                        self.remember(slug, domain, &good.id, *ip);
+                    }
+                    continue;
+                }
+                let body = json!({"name": domain, "content": ip.to_string()});
                 match self.call(Method::POST, &path, Some(body)).await {
                     Ok(created) => {
                         let id = created
                             .as_ref()
                             .and_then(|body| body.pointer("/data/id")?.as_str());
                         match id {
-                            Some(id) => self.remember(slug, domain, id, gate_ip),
+                            Some(id) => self.remember(slug, domain, id, *ip),
                             None => warn!("{domain}: NextDNS did not return the id of the rewrite"),
                         }
                     }
                     Err(e) => failures.push(format!("{domain}: {e:#}")),
                 }
-            } else if let Some(good) = same_name.iter().find(|r| r.points_to(gate_ip)) {
-                // Created before the ledger existed: adopt it.
-                if !is_tracked(domain, &good.id) {
-                    self.remember(slug, domain, &good.id, gate_ip);
-                }
-            } else {
-                warn!("{domain} has a rewrite to another target, the gate page is not shown");
             }
         }
         failures
@@ -178,7 +183,7 @@ impl NextDns {
     }
 
     /// Deletes the rewrites this daemon made that the config no longer wants: a domain
-    /// or client that is gone, a client that left rewrite mode, or another `gate_ip`.
+    /// or client that is gone, a client that left rewrite mode, or an IP no longer in `gate_ips`.
     async fn remove_stale_rewrites(&self, cfg: &Config) -> Vec<String> {
         let Some(ledger) = &self.ledger else {
             return Vec::new();
@@ -187,7 +192,7 @@ impl NextDns {
             Ok(rows) => rows,
             Err(e) => return vec![format!("rewrite ledger: {e:#}")],
         };
-        let gate_ip = cfg.nextdns.gate_ip;
+        let gate_ips = &cfg.nextdns.gate_ips;
         let stale: Vec<_> = rows
             .into_iter()
             .filter(|row| {
@@ -195,7 +200,7 @@ impl NextDns {
                     c.slug == row.slug
                         && c.mode == Mode::RewriteToGate
                         && c.domains.contains(&row.domain)
-                }) && row.content.parse() == Ok(gate_ip);
+                }) && row.content.parse().is_ok_and(|ip| gate_ips.contains(&ip));
                 !wanted
             })
             .collect();
@@ -220,6 +225,42 @@ impl NextDns {
             self.forget(&row.id);
         }
         failures
+    }
+
+    /// Makes every wanted `(domain, active)` denylist entry exist with that state
+    /// (active = blocked). Missing entries are created, others with a different state
+    /// patched, the rest of the denylist is left alone. Sends nothing in a dry run.
+    pub async fn ensure_denylist(&self, wanted: &[(String, bool)]) -> Result<()> {
+        if self.dry_run || wanted.is_empty() {
+            return Ok(());
+        }
+        let list = format!("/profiles/{}/denylist", self.profile);
+        let existing: Vec<DenyEntry> = self.list(&list).await.context("cannot list the denylist")?;
+        let mut failures = Vec::new();
+        for (domain, active) in wanted {
+            let current = existing
+                .iter()
+                .find(|e| normalize_domain(&e.id) == *domain)
+                .map(|e| e.active);
+            let result = match current {
+                None => {
+                    let entry = json!({"id": domain, "active": active});
+                    self.call(Method::POST, &list, Some(entry)).await
+                }
+                Some(current) if current != *active => {
+                    let path = format!("{list}/{domain}");
+                    self.call(Method::PATCH, &path, Some(json!({"active": active}))).await
+                }
+                Some(_) => Ok(None),
+            };
+            if let Err(e) = result {
+                failures.push(format!("{domain}: {e:#}"));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("NextDNS denylist failed: {}", failures.join("; "));
+        }
+        Ok(())
     }
 
     /// Closed = the denylist entry is active; a missing entry is created when closing.
@@ -255,7 +296,7 @@ impl NextDns {
             if open_slugs.contains(&client.slug) {
                 continue;
             }
-            if let Err(e) = self.apply(client, false, cfg.nextdns.gate_ip).await {
+            if let Err(e) = self.apply(client, false, &cfg.nextdns.gate_ips).await {
                 failures.push(format!("{e:#}"));
             }
         }
@@ -434,6 +475,13 @@ impl Rewrite {
     }
 }
 
+#[derive(Deserialize)]
+struct DenyEntry {
+    id: String,
+    #[serde(default)]
+    active: bool,
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub id: String,
@@ -551,7 +599,40 @@ mod tests {
                 .await;
         }
         let client = rewriting(&["a.example", "b.example"]);
-        dns(&server).apply(&client, false, gate()).await.unwrap();
+        dns(&server).apply(&client, false, &[gate()]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_gate_ip_gets_a_rewrite_and_open_removes_them_all() {
+        let tailnet: IpAddr = "100.64.0.7".parse().unwrap();
+        let server = MockServer::start().await;
+        // One rewrite already points to the LAN gate; only the tailnet one is missing.
+        mount_list(&server, vec![rewrite("r1", "a.example", "192.168.1.10")]).await;
+        Mock::given(method("POST"))
+            .and(path(REWRITES))
+            .and(body_json(json!({"name": "a.example", "content": "100.64.0.7"})))
+            .respond_with(created())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = rewriting(&["a.example"]);
+        dns(&server).apply(&client, false, &[gate(), tailnet]).await.unwrap();
+
+        let server = MockServer::start().await;
+        mount_list(
+            &server,
+            vec![
+                rewrite("r1", "a.example", "192.168.1.10"),
+                rewrite("r2", "a.example", "100.64.0.7"),
+            ],
+        )
+        .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(2)
+            .mount(&server)
+            .await;
+        dns(&server).apply(&client, true, &[gate(), tailnet]).await.unwrap();
     }
 
     #[tokio::test]
@@ -560,7 +641,7 @@ mod tests {
         let existing = rewrite("r1", "A.Example.", "192.168.1.10");
         mount_list(&server, vec![existing]).await;
         let client = rewriting(&["a.example"]);
-        dns(&server).apply(&client, false, gate()).await.unwrap();
+        dns(&server).apply(&client, false, &[gate()]).await.unwrap();
         assert!(writes(&server).await.is_empty());
     }
 
@@ -579,7 +660,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = rewriting(&["a.example"]);
-        let error = dns(&server).apply(&client, true, gate()).await.unwrap_err();
+        let error = dns(&server).apply(&client, true, &[gate()]).await.unwrap_err();
         // Foreign rewrites are left alone, but the domain stays redirected.
         assert_eq!(writes(&server).await, [format!("DELETE {REWRITES}/own")]);
         let error = format!("{error:#}");
@@ -602,7 +683,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = rewriting(&["a.example"]);
-        dns(&server).apply(&client, true, gate()).await.unwrap();
+        dns(&server).apply(&client, true, &[gate()]).await.unwrap();
     }
 
     fn ledger_in(dir: &tempfile::TempDir) -> Arc<Ledger> {
@@ -653,7 +734,7 @@ mod tests {
 
         // The gate moves: a new process finds the old rewrite by id, not by its content.
         let mut cfg_new = config(vec![rewriting(&["a.example"])]);
-        cfg_new.nextdns.gate_ip = "192.168.1.99".parse().unwrap();
+        cfg_new.nextdns.gate_ips = vec!["192.168.1.99".parse().unwrap()];
         dns(&server).with_ledger(ledger.clone()).ensure_closed_on_start(&cfg_new, &[]).await.unwrap();
         let rows = ledger.rewrites().unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -667,10 +748,10 @@ mod tests {
         assert_eq!(writes, [format!("POST {REWRITES}"), format!("DELETE {REWRITES}/id1"), format!("POST {REWRITES}")]);
         // Opening later removes the new one although it points to a changed address.
         let mut open_cfg = cfg_new.clone();
-        open_cfg.nextdns.gate_ip = "192.168.1.5".parse().unwrap();
+        open_cfg.nextdns.gate_ips = vec!["192.168.1.5".parse().unwrap()];
         dns(&server)
             .with_ledger(ledger.clone())
-            .apply(&open_cfg.clients[0], true, open_cfg.nextdns.gate_ip)
+            .apply(&open_cfg.clients[0], true, &open_cfg.nextdns.gate_ips)
             .await
             .unwrap();
         assert!(ledger.rewrites().unwrap().is_empty());
@@ -717,7 +798,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let client = pausing(&["a.example"]);
-            dns(&server).apply(&client, open, gate()).await.unwrap();
+            dns(&server).apply(&client, open, &[gate()]).await.unwrap();
         }
     }
 
@@ -737,7 +818,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        dns(&server).apply(&pausing(&["a.example"]), false, gate()).await.unwrap();
+        dns(&server).apply(&pausing(&["a.example"]), false, &[gate()]).await.unwrap();
 
         // A failing create is a failure, and an errors body is one even on 200.
         let server = MockServer::start().await;
@@ -749,7 +830,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"errors": [{"code": "invalid"}]})))
             .mount(&server)
             .await;
-        let error = dns(&server).apply(&pausing(&["a.example"]), false, gate()).await.unwrap_err();
+        let error = dns(&server).apply(&pausing(&["a.example"]), false, &[gate()]).await.unwrap_err();
         assert!(format!("{error:#}").contains("a.example"), "{error:#}");
     }
 
@@ -762,7 +843,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(500)).expect(0).mount(&server).await;
-        dns(&server).apply(&pausing(&["a.example"]), true, gate()).await.unwrap();
+        dns(&server).apply(&pausing(&["a.example"]), true, &[gate()]).await.unwrap();
         // A 404 without the notFound code is something else (wrong profile, wrong path).
         for body in [None, Some(json!({"errors": [{"code": "invalid"}]}))] {
             let server = MockServer::start().await;
@@ -772,13 +853,13 @@ mod tests {
             };
             Mock::given(method("PATCH")).respond_with(response).expect(1).mount(&server).await;
             Mock::given(method("POST")).respond_with(ResponseTemplate::new(204)).expect(0).mount(&server).await;
-            let error = dns(&server).apply(&pausing(&["a.example"]), true, gate()).await.unwrap_err();
+            let error = dns(&server).apply(&pausing(&["a.example"]), true, &[gate()]).await.unwrap_err();
             assert!(format!("{error:#}").contains("404"), "{error:#}");
         }
         // Other failures still count.
         let server = MockServer::start().await;
         Mock::given(method("PATCH")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
-        assert!(dns(&server).apply(&pausing(&["a.example"]), true, gate()).await.is_err());
+        assert!(dns(&server).apply(&pausing(&["a.example"]), true, &[gate()]).await.is_err());
     }
 
     #[tokio::test]
@@ -797,7 +878,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = pausing(&["bad.example", "good.example"]);
-        let error = dns(&server).apply(&client, true, gate()).await.unwrap_err();
+        let error = dns(&server).apply(&client, true, &[gate()]).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("bad.example") && text.contains("500"), "{text}");
         assert!(!text.contains("good.example"), "{text}");
@@ -818,7 +899,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = pausing(&["bad.example", "good.example"]);
-        let error = dns(&server).apply(&client, true, gate()).await.unwrap_err();
+        let error = dns(&server).apply(&client, true, &[gate()]).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("bad.example") && text.contains("404"), "{text}");
         assert!(!text.contains("good.example"), "{text}");
@@ -843,7 +924,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = rewriting(&["bad.example", "good.example"]);
-        let error = dns(&server).apply(&client, false, gate()).await.unwrap_err();
+        let error = dns(&server).apply(&client, false, &[gate()]).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains("bad.example") && text.contains("conflict"), "{text}");
         assert!(!text.contains("good.example"), "{text}");
@@ -864,7 +945,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let client = rewriting(&["a.example"]);
-            let error = dns(&server).apply(&client, false, gate()).await.unwrap_err();
+            let error = dns(&server).apply(&client, false, &[gate()]).await.unwrap_err();
             assert!(format!("{error:#}").contains("a.example"));
             assert!(writes(&server).await.is_empty());
         }
@@ -887,7 +968,7 @@ mod tests {
             .mount(&server)
             .await;
         let client = rewriting(&["a.example"]);
-        dns(&server).apply(&client, false, gate()).await.unwrap();
+        dns(&server).apply(&client, false, &[gate()]).await.unwrap();
     }
 
     #[tokio::test]
@@ -902,7 +983,7 @@ mod tests {
         // A server echoing the key, and one that is not there at all.
         for dns in [dns(&server), dns_at("http://127.0.0.1:1", false)] {
             let client = rewriting(&["a.example"]);
-            let applied = dns.apply(&client, false, gate()).await.unwrap_err();
+            let applied = dns.apply(&client, false, &[gate()]).await.unwrap_err();
             let listed = dns.profiles().await.unwrap_err();
             for error in [applied, listed] {
                 let text = format!("{error} / {error:#} / {error:?}");
@@ -931,7 +1012,7 @@ mod tests {
         let dns = dns_at(&server.uri(), true);
         for client in [rewriting(&["a.example"]), pausing(&["a.example"])] {
             for open in [true, false] {
-                dns.apply(&client, open, gate()).await.unwrap();
+                dns.apply(&client, open, &[gate()]).await.unwrap();
             }
         }
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -950,7 +1031,7 @@ mod tests {
             nextdns: NextDnsConfig {
                 profile: "abc123".into(),
                 dry_run: false,
-                gate_ip: gate(),
+                gate_ips: vec![gate()],
             },
             clients,
         }

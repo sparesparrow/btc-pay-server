@@ -314,7 +314,7 @@ mod tests {
                 format!("http://192.168.1.10/{SLUG}/"),
             )
         );
-        let v6 = replaced(EXAMPLE, "gate_ip = \"192.168.1.10\"", "gate_ip = \"2001:db8::1\"");
+        let v6 = replaced(EXAMPLE, "gate_ips = [\"192.168.1.10\"]", "gate_ips = [\"2001:db8::1\", \"192.168.1.10\"]");
         assert_eq!(
             client_urls(&load(&v6), SLUG).unwrap().0,
             format!("http://[2001:db8::1]/api/status/{SLUG}")

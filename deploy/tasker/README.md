@@ -32,7 +32,7 @@ sudo chown "$USER" ~/Paygate.prj.xml
 - Adresa stránky: `public_page_url`, jinak jako adresa brány níže.
 - Výchozí výstup `deploy/tasker/Paygate.prj.xml` je v repu jen vzor z `paygate.example.toml`
   (testovací slug a adresa). Reálný export do repa necommituj; bez `--out` příkaz s jinou konfigurací než `paygate.example.toml` selže.
-- Adresa brány (stav): `public_status_url` (koncové `/` se odřízne), jinak `http://<gate_ip>`.
+- Adresa brány (stav): `public_status_url` (koncové `/` se odřízne), jinak `http://<první gate_ips>`.
   IPv6 adresa se uvede v hranatých závorkách.
 - Názvy balíčků: `adb shell pm list packages | grep -i youtube`, nebo výběr v Taskeru v kontextu Application.
 

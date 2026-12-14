@@ -9,6 +9,7 @@ mod nextdns;
 mod onchain;
 mod sitegen;
 mod tasker;
+mod tick;
 mod tls;
 mod watcher;
 
@@ -19,11 +20,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: paygate <gen|serve|check-nextdns> [--config paygate.toml]\n       paygate ca <init|export|fingerprint> [--dir DIR] [--config paygate.toml] [--force]\n       paygate tasker --slug SLUG --apps PKG[,PKG...] [--config paygate.toml] [--out FILE]";
+const USAGE: &str = "usage: paygate <gen|serve|check-nextdns> [--config paygate.toml]\n       paygate tick [--config paygate.toml] [--db FILE]\n       paygate ca <init|export|fingerprint> [--dir DIR] [--config paygate.toml] [--force]\n       paygate tasker --slug SLUG --apps PKG[,PKG...] [--config paygate.toml] [--out FILE]";
 
 fn main() -> ExitCode {
-    env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "tick") {
+        // Public CI logs: no logger (watcher lines carry slugs and domains), no raw errors.
+        return tick_command(&args[1..]);
+    }
+    env_logger::init();
     match run(&args) {
         Ok(code) => code,
         Err(e) => {
@@ -58,6 +63,69 @@ fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     serve(config)
+}
+
+/// `paygate tick [--config FILE] [--db FILE]`: one watcher pass for a scheduled run. It
+/// prints one line of counts and error classes; nothing else, whatever goes wrong.
+fn tick_command(args: &[String]) -> ExitCode {
+    let generic = |kind: &str| {
+        println!("error kind={kind}");
+        ExitCode::FAILURE
+    };
+    let (mut config_path, mut db) = ("paygate.toml", None);
+    let mut rest = args;
+    while let Some((flag, tail)) = rest.split_first() {
+        let Some((value, tail)) = tail.split_first() else {
+            return generic("usage");
+        };
+        rest = tail;
+        match flag.as_str() {
+            "--config" => config_path = value.as_str(),
+            "--db" => db = Some(std::path::PathBuf::from(value)),
+            _ => return generic("usage"),
+        }
+    }
+    // The config error can quote values.
+    let Ok(mut config) = config::Config::load(Path::new(config_path)) else {
+        return generic("config");
+    };
+    if let Some(db) = db {
+        config.db_path = db;
+    }
+    let key = nextdns_api_key();
+    if key.is_none() && !config.nextdns.dry_run {
+        return generic("config");
+    }
+    let Ok(ledger) = ledger::Ledger::open(&config.db_path) else {
+        return generic("ledger");
+    };
+    let ledger = Arc::new(ledger);
+    let dns = Arc::new(
+        nextdns::NextDns::new(
+            key.unwrap_or_default(),
+            config.nextdns.profile.clone(),
+            nextdns::BASE_URL.into(),
+            config.nextdns.dry_run,
+        )
+        .with_ledger(ledger.clone()),
+    );
+    let chain = Arc::new(onchain::Esplora::new(&config.chain.esplora_url));
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        return generic("runtime");
+    };
+    let code = runtime.block_on(tick::run(
+        Arc::new(config),
+        chain,
+        ledger,
+        dns,
+        chrono::Utc::now(),
+        &mut std::io::stdout(),
+    ));
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 /// `paygate ca init|export|fingerprint`: the local CA for the https replacement page.

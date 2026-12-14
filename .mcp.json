@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "nextdns-logs": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["-I", "${CLAUDE_PROJECT_DIR:-.}/scripts/nextdns_logs.py", "--mcp"],
+      "env": {
+        "NEXTDNS_API_KEY": "${NEXTDNS_API_KEY}",
+        "NEXTDNS_PROFILE": "${NEXTDNS_PROFILE:-e5837e}"
+      }
+    }
+  }
+}

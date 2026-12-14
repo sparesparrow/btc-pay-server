@@ -1,0 +1,118 @@
+name: Watch
+
+# Jeden průchod hlídače plateb každých 5 minut (`paygate tick`), místo trvale běžícího
+# `paygate serve`. Repo je veřejné, takže logy jsou veřejné: `tick` tiskne jen počty
+# a obecné třídy chyb. Stav (SQLite) žije ve větvi `paygate-state`.
+#
+# Záměrně žádné triggery push / pull_request: tajemství se nesmí dostat k forkům.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write # jen kvůli push do větve paygate-state
+
+concurrency:
+  group: paygate-watch
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Stav: větev paygate-state, soubor paygate.db. Chybějící větev = vůbec první běh
+      # (smí založit novou DB). Existující větev bez souboru = ztráta stavu, běh MUSÍ selhat,
+      # jinak by hlídač vzal skutečné platby jako historii (ledger.baseline).
+      - name: Check out state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          url="https://github.com/${REPO}"
+          rc=0
+          git ls-remote --heads --exit-code "$url" paygate-state >/dev/null 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            git clone --quiet --depth 1 --branch paygate-state "$url" state
+            if [ ! -f state/paygate.db ]; then
+              echo "::error::Branch paygate-state exists but paygate.db is missing. Refusing to create a new DB (it would treat real payments as history). Restore the file from git history."
+              exit 1
+            fi
+            echo "state: existing database found"
+          elif [ "$rc" -eq 2 ]; then
+            git init --quiet -b paygate-state state
+            git -C state remote add origin "$url"
+            echo "state: first run, branch paygate-state does not exist yet, a new database will be created"
+          else
+            echo "::error::Cannot determine whether branch paygate-state exists (git ls-remote failed with $rc)."
+            exit 1
+          fi
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          git -C state config http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+
+      - name: Write config
+        env:
+          PAYGATE_CONFIG: ${{ secrets.PAYGATE_CONFIG }}
+        run: |
+          set -eu
+          if [ -z "$PAYGATE_CONFIG" ]; then
+            echo "::error::Secret PAYGATE_CONFIG is empty or not set."
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$PAYGATE_CONFIG" > "$RUNNER_TEMP/paygate.toml"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # Pád ticku (chyba NextDNS) nesmí zahodit nový stav: DB se uloží i tak a krok
+      # "Fail on tick error" pak běh označí jako neúspěšný.
+      - name: Tick
+        id: tick
+        continue-on-error: true
+        env:
+          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}
+        run: ./target/release/paygate tick --config "$RUNNER_TEMP/paygate.toml" --db state/paygate.db
+
+      - name: Save state
+        if: steps.tick.outcome == 'success' || steps.tick.outcome == 'failure'
+        run: |
+          set -eu
+          cd state
+          # *.db je v .gitignore hlavní větve; ve větvi stavu přidáváme soubor natvrdo.
+          git add -f paygate.db
+          if git diff --cached --quiet; then
+            echo "state: unchanged"
+            exit 0
+          fi
+          git -c user.name='paygate-bot' -c user.email='paygate-bot@users.noreply.github.com' \
+            commit --quiet -m 'state [skip ci]'
+          # Jen fast-forward push (žádný rebase); jedno opakování při přechodné chybě.
+          git push --quiet origin HEAD:paygate-state || {
+            sleep 5
+            git push --quiet origin HEAD:paygate-state
+          }
+          echo "state: saved"
+
+      - name: Remove config
+        if: always()
+        run: rm -f "$RUNNER_TEMP/paygate.toml"
+
+      - name: Fail on tick error
+        if: steps.tick.outcome == 'failure'
+        run: |
+          echo "::error::paygate tick reported errors (see the summary line above)."
+          exit 1
