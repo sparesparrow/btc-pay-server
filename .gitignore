@@ -1,17 +1,14 @@
 /target
-/paygate.toml
+paygate.toml
 *.db
+.env
+ca.key
+*.key
+ca/
+site/
 *.db-journal
 *.db-wal
 *.db-shm
-.env
-
-# local CA: ca.key must never leave the gate machine
-/ca/
-ca.key
-*.key
-/site
-
 ui/node_modules/
 ui/dist/
 ui/bundle.html

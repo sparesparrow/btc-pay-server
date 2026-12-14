@@ -1,36 +1,45 @@
-const api = typeof browser !== "undefined" ? browser : chrome;
+const api = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
+const msg = (text) => { $('msg').textContent = text; };
 
 async function init() {
-  const s = await api.storage.local.get(["statusBase", "slug", "domains", "pageUrl"]);
-  $("statusBase").value = s.statusBase || "";
-  $("slug").value = s.slug || "";
-  $("domains").value = (s.domains || []).join("\n");
-  $("pageUrl").value = s.pageUrl || "";
+  const cfg = await api.storage.local.get(['statusBase', 'slug', 'domains', 'page_url']);
+  $('statusBase').value = cfg.statusBase || '';
+  $('slug').value = cfg.slug || '';
+  $('domains').value = (cfg.domains || []).join('\n');
+  $('page_url').value = cfg.page_url || '';
 }
 
-$("load").addEventListener("click", async () => {
-  const base = $("statusBase").value.replace(/\/+$/, "");
-  try {
-    const res = await fetch(`${base}/api/client/${encodeURIComponent($("slug").value)}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const j = await res.json();
-    $("domains").value = j.domains.join("\n");
-    $("pageUrl").value = j.page_url;
-    $("msg").textContent = "Načteno";
-  } catch (e) {
-    $("msg").textContent = `Chyba: ${e.message}`;
-  }
-});
-
-$("save").addEventListener("click", async () => {
+async function save() {
+  const domains = $('domains').value.split('\n').map((d) => d.trim().toLowerCase()).filter(Boolean);
   await api.storage.local.set({
-    statusBase: $("statusBase").value.trim(),
-    slug: $("slug").value.trim(),
-    domains: $("domains").value.split("\n").map((d) => d.trim()).filter(Boolean),
-    pageUrl: $("pageUrl").value.trim(),
+    statusBase: $('statusBase').value.trim().replace(/\/+$/, ''),
+    slug: $('slug').value.trim(),
+    domains,
+    page_url: $('page_url').value.trim(),
   });
-  $("msg").textContent = "Uloženo";
-});
+  msg('Uloženo.');
+}
 
+async function load() {
+  const base = $('statusBase').value.trim().replace(/\/+$/, '');
+  const slug = $('slug').value.trim();
+  if (!base || !slug) return msg('Vyplň adresu brány a slug.');
+  try {
+    const res = await fetch(`${base}/api/client/${encodeURIComponent(slug)}`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return msg(`Brána odpověděla ${res.status}.`);
+    const body = await res.json();
+    $('domains').value = (body.domains || []).join('\n');
+    $('page_url').value = body.page_url || '';
+    msg('Domény načteny, ulož je tlačítkem Uložit.');
+  } catch {
+    msg('Bránu se nepodařilo kontaktovat.');
+  }
+}
+
+$('save').addEventListener('click', save);
+$('load').addEventListener('click', load);
 init();

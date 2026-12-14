@@ -1,26 +1,151 @@
 [
   {
-    "txid": "aaaa000000000000000000000000000000000000000000000000000000000001",
-    "vout": [
-      {"scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "value": 600},
-      {"scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "value": 400},
-      {"scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g", "value": 5000}
+    "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "vin": [
+      {
+        "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+        "vout": 0,
+        "prevout": {
+          "scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g",
+          "value": 5000
+        },
+        "is_coinbase": false
+      },
+      {
+        "txid": "2222222222222222222222222222222222222222222222222222222222222222",
+        "vout": 3,
+        "prevout": {
+          "scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g",
+          "value": 5000
+        },
+        "is_coinbase": false
+      }
     ],
-    "status": {"confirmed": true, "block_height": 98}
+    "vout": [
+      {
+        "scriptpubkey": "0014",
+        "value": 600,
+        "scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+      },
+      {
+        "scriptpubkey": "0014",
+        "value": 5000,
+        "scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
+      },
+      {
+        "scriptpubkey": "0014",
+        "value": 400,
+        "scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+      },
+      {
+        "scriptpubkey": "0014",
+        "value": 0
+      }
+    ],
+    "status": {
+      "confirmed": false
+    }
   },
   {
-    "txid": "aaaa000000000000000000000000000000000000000000000000000000000002",
-    "vout": [
-      {"scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "value": 2100}
+    "txid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "vin": [
+      {
+        "txid": "3333333333333333333333333333333333333333333333333333333333333333",
+        "vout": 1,
+        "prevout": {
+          "scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g",
+          "value": 5000
+        },
+        "is_coinbase": false
+      }
     ],
-    "status": {"confirmed": false}
+    "vout": [
+      {
+        "scriptpubkey": "0014",
+        "value": 700,
+        "scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+      }
+    ],
+    "status": {
+      "confirmed": true,
+      "block_height": 98
+    }
   },
   {
-    "txid": "aaaa000000000000000000000000000000000000000000000000000000000003",
-    "vout": [
-      {"scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g", "value": 7000},
-      {"scriptpubkey_op_return": "ignored", "value": 0}
+    "txid": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "vin": [
+      {
+        "txid": "4444444444444444444444444444444444444444444444444444444444444444",
+        "vout": 0,
+        "prevout": {
+          "scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+          "value": 900
+        },
+        "is_coinbase": false
+      }
     ],
-    "status": {"confirmed": true, "block_height": 90}
+    "vout": [
+      {
+        "scriptpubkey": "0014",
+        "value": 800,
+        "scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
+      }
+    ],
+    "status": {
+      "confirmed": true,
+      "block_height": 97
+    }
+  },
+  {
+    "txid": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "vin": [
+      {
+        "txid": "0000000000000000000000000000000000000000000000000000000000000000",
+        "vout": 4294967295,
+        "prevout": null,
+        "is_coinbase": true
+      }
+    ],
+    "vout": [
+      {
+        "scriptpubkey": "0014",
+        "value": 50,
+        "scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+      }
+    ],
+    "status": {
+      "confirmed": true,
+      "block_height": 100
+    }
+  },
+  {
+    "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "vin": [
+      {
+        "txid": "5555555555555555555555555555555555555555555555555555555555555555",
+        "vout": 0,
+        "prevout": {
+          "scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
+          "value": 2000
+        },
+        "is_coinbase": false
+      }
+    ],
+    "vout": [
+      {
+        "scriptpubkey": "0014",
+        "value": 900,
+        "scriptpubkey_address": "bc1qnjg0jd8228aq7egyzacy8cys3knf9xvrerkf9g"
+      },
+      {
+        "scriptpubkey": "0014",
+        "value": 1000,
+        "scriptpubkey_address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
+      }
+    ],
+    "status": {
+      "confirmed": true,
+      "block_height": 99
+    }
   }
 ]

@@ -3,7 +3,7 @@
 ```bash
 cargo build --release && sudo install -m 755 target/release/paygate /usr/local/bin/paygate
 sudo install -m 600 -o root -g root deploy/paygate.env.example /etc/paygate.env   # doplň NEXTDNS_API_KEY
-sudo install -m 644 paygate.example.toml /etc/paygate.toml                        # uprav adresu, slug, doménu, gate_ip
+sudo install -m 644 paygate.example.toml /etc/paygate.toml                        # uprav adresu, slug, doménu, gate_ips
 sudo install -m 644 deploy/paygate.service /etc/systemd/system/paygate.service
 sudo systemctl daemon-reload && sudo systemctl enable --now paygate
 systemd-analyze security paygate        # kontrola hardeningu

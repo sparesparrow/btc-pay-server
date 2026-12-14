@@ -1,36 +1,37 @@
-# Example configuration. Copy to paygate.toml (git-ignored) and edit.
-# NEXTDNS_API_KEY is read from the environment only, never put it here.
-# Never put a private key, WIF, xprv or seed words here; only receiving addresses.
+# Copy to paygate.toml (git-ignored). Public addresses only.
+# NEXTDNS_API_KEY comes from the environment.
 
 listen = "0.0.0.0:8080"
 site_dir = "site"
 db_path = "paygate.db"
-# public_status_url = "https://example.invalid"
+# public_status_url = "https://gate.example"
+# Only when the client pages live elsewhere (GitHub Pages, Vercel); the daemon holds the status API.
+# public_page_url = "https://example.github.io/paygate"
 allowed_origins = []
 
 [chain]
 network = "bitcoin"
 esplora_url = "https://mempool.space/api"
-# 0 = unconfirmed payments count, but they can be replaced (RBF)
-min_confirmations = 1
+min_confirmations = 0
 poll_seconds = 30
 
 [nextdns]
 profile = "e5837e"
-gate_ip = "192.168.1.10"
-# Rozhraní, na kterých brána poslouchá na portech 80/443 (výchozí = všechny gate_ips, ne všechna rozhraní).
-# gate_bind = "0.0.0.0"   # jen když to opravdu chceš (veřejná IP / přesměrování portů = vidí to internet)
 dry_run = false
+# LAN and/or Tailscale IPs of the gate; every closed domain is rewritten to each.
+# The first one builds the page and status URLs. `gate_ip = "…"` still works for one.
+gate_ips = ["192.168.1.10"]
 
 [[clients]]
-slug = "k7f3q9x2m4aa"
+# Random URL token: openssl rand -hex 8
+slug = "k7f3q9d2m4x8a1b6"
 label = "Test"
-# WARNING: this is the publicly known BIP84 test-vector address. It is for this
-# example only. Replace it with a fresh address from the owner's own wallet
-# before production, and never fund this one.
+# !!! TESTOVACÍ VEKTOR S VEŘEJNÝM PRIVÁTNÍM KLÍČEM – NIKDY NA NI NEPOSÍLEJ !!!
+# (BIP84 test vector: the private key is public. Replace before real use.)
 address = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
 domains = ["paygate-test.example"]
 mode = "rewrite_to_gate"
 price_sats_per_hour = 1000
 min_sats = 500
-links = []
+# webhook = "https://hooks.example/paygate"
+# links = [{ title = "APK", url = "https://downloads.example/app.apk" }]

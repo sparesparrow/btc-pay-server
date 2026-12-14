@@ -15,13 +15,16 @@ use crate::nextdns::NextDns;
 use crate::onchain::ChainSource;
 use crate::watcher::{TickReport, Watcher};
 
-/// Generic class of an internal error string, derived from its fixed prefix only.
+/// Generic class of an internal error string. Only the fixed class names are ever printed.
 fn kind(err: &str) -> &'static str {
-    match err.split_whitespace().next() {
-        Some("chain") => "chain",
-        Some("ledger") => "ledger",
-        Some("open" | "close" | "drift" | "nextdns") => "nextdns",
-        _ => "other",
+    if err.to_ascii_lowercase().contains("esplora") {
+        "chain"
+    } else if err.starts_with("ledger") || err.contains("ledger:") {
+        "ledger"
+    } else if err.contains("NextDNS") || err.contains("rewrite") || err.contains("closing on start") {
+        "nextdns"
+    } else {
+        "other"
     }
 }
 
@@ -41,7 +44,12 @@ fn summary(rep: &TickReport) -> String {
     line
 }
 
-/// Runs exactly one tick and writes a one-line summary. Returns the exit code.
+/// Runs exactly one pass and writes a one-line summary. Returns the exit code.
+///
+/// Before the watcher: denylist clients get every domain on the denylist, blocked unless
+/// a window is open, and a client seen for the first time is baselined, so that payments
+/// already on its address are history and never credited. A first-sight client is only
+/// baselined once it is blocked (fail closed); otherwise the next run tries again.
 pub async fn run(
     cfg: Arc<Config>,
     chain: Arc<dyn ChainSource>,
@@ -51,21 +59,22 @@ pub async fn run(
     out: &mut dyn Write,
 ) -> i32 {
     let mut rep = TickReport::default();
-
-    // Denylist clients: every domain must exist, blocked unless a window is open.
-    // A client never seen before counts as closed (fail closed).
     let mut wanted: Vec<(String, bool)> = Vec::new();
-    let mut first_sight = false;
-    for c in cfg.clients.iter().filter(|c| c.mode == Mode::DenylistPause) {
+    let mut unknown = Vec::new();
+    for c in &cfg.clients {
         let known = ledger.is_known(&c.slug);
         let open = match &known {
-            Ok(true) => ledger.status(&c.slug, now).map(|s| s.open),
+            Ok(true) => ledger.status(&c.slug, now).map(|s| s.open_until.is_some()),
             _ => Ok(false),
         };
         match (known, open) {
-            (Ok(k), Ok(open)) => {
-                first_sight |= !k;
-                wanted.extend(c.domains.iter().map(|d| (d.clone(), !open)));
+            (Ok(known), Ok(open)) => {
+                if !known {
+                    unknown.push(c);
+                }
+                if c.mode == Mode::DenylistPause {
+                    wanted.extend(c.domains.iter().map(|d| (d.clone(), !open)));
+                }
             }
             _ => rep.errors.push("ledger state".into()),
         }
@@ -74,17 +83,30 @@ pub async fn run(
         let _ = writeln!(out, "{}", summary(&rep));
         return 1;
     }
-    if nextdns.ensure_denylist(&wanted).await.is_err() {
-        rep.errors.push("nextdns denylist".into());
-        // Baselining a first-sight client without having blocked it would never be retried.
-        if first_sight {
-            let _ = writeln!(out, "{}", summary(&rep));
-            return 1;
+    let blocked = nextdns.ensure_denylist(&wanted).await.is_ok();
+    if !blocked {
+        rep.errors.push("NextDNS denylist".into());
+    }
+    for c in unknown {
+        if c.mode == Mode::DenylistPause && !blocked {
+            continue;
+        }
+        match chain.incoming(&c.address).await {
+            Ok(history) => {
+                if ledger.baseline(&c.slug, &history, now).is_err() {
+                    rep.errors.push("ledger baseline".into());
+                }
+            }
+            Err(_) => rep.errors.push("Esplora history".into()),
         }
     }
+    // A client still unknown here would have its history credited: it waits for the next run.
+    let mut known = (*cfg).clone();
+    known.clients.retain(|c| ledger.is_known(&c.slug).unwrap_or(false));
+    let cfg = Arc::new(known);
 
-    let w = Watcher::new(cfg, chain, ledger, nextdns);
-    let t = w.tick(now).await;
+    let mut watcher = Watcher::resume(cfg, chain, ledger, nextdns);
+    let t = watcher.tick(now).await;
     rep.credited = t.credited;
     rep.opened = t.opened;
     rep.closed = t.closed;
@@ -96,8 +118,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onchain::Incoming;
-    use async_trait::async_trait;
+    use crate::onchain::{Incoming, IncomingFuture};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -111,17 +132,20 @@ mod tests {
         fail: bool,
     }
 
-    #[async_trait]
     impl ChainSource for Chain {
-        async fn incoming(&self, address: &str) -> anyhow::Result<Vec<Incoming>> {
-            if self.fail {
-                anyhow::bail!("esplora down for {address} {DOMAIN}");
-            }
-            Ok(vec![Incoming {
-                txid: TXID.into(),
-                sats: 123_456_789,
-                confirmations: 3,
-            }])
+        fn incoming<'a>(&'a self, address: &'a str) -> IncomingFuture<'a> {
+            let fail = self.fail;
+            Box::pin(async move {
+                if fail {
+                    anyhow::bail!("Esplora down for {address} {DOMAIN}");
+                }
+                Ok(vec![Incoming {
+                    txid: TXID.into(),
+                    sats: 123_456_789,
+                    confirmations: 3,
+                    spends: vec![],
+                }])
+            })
         }
     }
 
@@ -189,6 +213,17 @@ mod tests {
     #[tokio::test]
     async fn chain_error_exits_1_with_generic_kind() {
         let s = MockServer::start().await;
+        // NextDNS accepts the closed state that every run confirms.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": {"id": "r1"}})),
+            )
+            .mount(&s)
+            .await;
         let (code, out) = go(&s, "rewrite_to_gate", true, true).await;
         assert_eq!(code, 1);
         assert_eq!(
@@ -265,13 +300,18 @@ mod tests {
             .expect(1)
             .mount(&s)
             .await;
+        // The watcher confirms the closed state once more.
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&s)
+            .await;
         let (_d, l) = fresh_ledger();
         // The chain shows a confirmed old payment: baseline must not credit it.
         let (code, out) = deny_run(&s, l.clone(), false).await;
         assert_eq!(code, 0, "{out}");
         assert_eq!(out.trim(), "credited=0 opened=0 closed=0 errors=0");
         assert!(l.is_known(SLUG).unwrap());
-        assert!(!l.status(SLUG, now()).unwrap().open);
+        assert_eq!(l.status(SLUG, now()).unwrap().open_until, None);
         assert_clean(&out);
     }
 
@@ -292,7 +332,7 @@ mod tests {
                 serde_json::json!({"active": true}),
             ))
             .respond_with(ResponseTemplate::new(204))
-            .expect(1)
+            .expect(1..)
             .mount(&s)
             .await;
         let (_d, l) = fresh_ledger();
@@ -330,7 +370,7 @@ mod tests {
         let (code, out) = deny_run(&s, l.clone(), true).await;
         assert_eq!(code, 1);
         assert!(out.starts_with("credited=1 "), "{out}");
-        assert!(l.status(SLUG, now()).unwrap().open);
+        assert!(l.status(SLUG, now()).unwrap().open_until.is_some());
         assert_clean(&out);
     }
 }
