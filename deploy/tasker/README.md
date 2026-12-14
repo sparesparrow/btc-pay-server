@@ -16,9 +16,10 @@ a nemusí odpovídat jeho formátu. Spolehlivá cesta je ruční sestavení podl
      `Flash "Zaplať a odemkni"`,
   3. `End If`.
 
-**Netestováno: chování při chybě.** Při nedosažitelné bráně je `%http_data` prázdné a podmínka `!~`
-by platila, takže by se ukázala stránka brány. To ale platí jen tehdy, když Tasker po chybě
-`HTTP Request` úlohu pokračuje. Pokud ji přeruší, aplikace zůstane dostupná. Chování ověř na telefonu.
+**Při chybě se blokuje.** Akce `HTTP Request` má zapnuté „pokračovat po chybě“ (`<se>false</se>`
+v XML). Při nedosažitelné bráně je `%http_data` prázdné, podmínka `!~` platí a ukáže se stránka
+brány. Bez toho by Tasker úlohu po chybě přerušil a aplikace by zůstala dostupná. Na telefonu
+ověř: vypni Wi‑Fi i data, otevři hlídanou aplikaci, musí se ukázat stránka brány (nebo chyba prohlížeče).
 
 ## Generování
 

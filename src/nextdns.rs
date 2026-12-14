@@ -16,6 +16,11 @@ use std::time::Duration;
 
 pub const BASE_URL: &str = "https://api.nextdns.io";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// NextDNS allows about 60 writes a minute per profile and answers 429 beyond that.
+const RATE_LIMIT_RETRIES: u32 = 3;
+const RATE_LIMIT_DELAY: Duration = Duration::from_secs(2);
+// Short enough that a tick in GitHub Actions (4 min limit) still finishes.
+const RATE_LIMIT_MAX_DELAY: Duration = Duration::from_secs(20);
 
 // No `Debug`: it would print the key.
 pub struct NextDns {
@@ -24,6 +29,8 @@ pub struct NextDns {
     base_url: String,
     dry_run: bool,
     http: reqwest::Client,
+    /// First wait after a 429 when the server sends no `Retry-After`; doubles each retry.
+    retry_delay: Duration,
     /// Remembers which rewrites are ours; without it only `content == gate_ip` says so.
     ledger: Option<Arc<Ledger>>,
 }
@@ -36,6 +43,7 @@ impl NextDns {
             base_url: base_url.trim_end_matches('/').to_string(),
             dry_run,
             http: http_client(HTTP_TIMEOUT),
+            retry_delay: RATE_LIMIT_DELAY,
             ledger: None,
         }
     }
@@ -68,6 +76,9 @@ impl NextDns {
             Mode::RewriteToGate => self.apply_rewrites(&client.slug, &client.domains, open, gate_ips).await,
             Mode::DenylistPause => self.apply_denylist(&client.domains, open).await,
         };
+        if !open {
+            self.disable_overriding_allowlist(&client.domains).await;
+        }
         if !failures.is_empty() {
             bail!("NextDNS {action} failed: {}", failures.join("; "));
         }
@@ -257,10 +268,47 @@ impl NextDns {
                 failures.push(format!("{domain}: {e:#}"));
             }
         }
+        let blocked: Vec<String> = wanted
+            .iter()
+            .filter(|(_, active)| *active)
+            .map(|(domain, _)| domain.clone())
+            .collect();
+        self.disable_overriding_allowlist(&blocked).await;
         if !failures.is_empty() {
             bail!("NextDNS denylist failed: {}", failures.join("; "));
         }
         Ok(())
+    }
+
+    /// An active allowlist entry for a domain, a parent or a subdomain of it wins over the
+    /// denylist (NextDNS docs), so one click in the NextDNS UI would open the domain for
+    /// good. Closing deactivates such entries. Best effort: a failure is only logged,
+    /// because the close itself has already been applied, and the next close tries again.
+    async fn disable_overriding_allowlist(&self, domains: &[String]) {
+        if self.dry_run || domains.is_empty() {
+            return;
+        }
+        let list = format!("/profiles/{}/allowlist", self.profile);
+        let entries: Vec<DenyEntry> = match self.list(&list).await {
+            Ok(entries) => entries,
+            Err(e) => return warn!("cannot check the allowlist: {e:#}"),
+        };
+        for entry in entries.iter().filter(|e| e.active) {
+            let id = normalize_domain(&entry.id);
+            if !domains.iter().any(|d| overlaps(d, &id)) {
+                continue;
+            }
+            let path = format!("{list}/{}", entry.id);
+            match self
+                .call(Method::PATCH, &path, Some(json!({"active": false})))
+                .await
+            {
+                Ok(_) => warn!("{id}: allowlist entry would bypass the gate; deactivated it"),
+                Err(e) => warn!(
+                    "{id}: allowlist entry would bypass the gate, cannot deactivate it: {e:#}"
+                ),
+            }
+        }
     }
 
     /// Closed = the denylist entry is active; a missing entry is created when closing.
@@ -345,6 +393,22 @@ impl NextDns {
                 }
             }
         }
+        let allowlist: Vec<String> = data
+            .get("allowlist")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.get("active").and_then(Value::as_bool) != Some(false))
+            .filter_map(|entry| entry.get("id")?.as_str())
+            .map(normalize_domain)
+            .collect();
+        for domain in cfg.clients.iter().flat_map(|c| &c.domains) {
+            if let Some(entry) = allowlist.iter().find(|entry| overlaps(domain, entry)) {
+                warnings.push(format!(
+                    "{domain} is gated, but the allowlist has {entry} active, which bypasses the gate; deactivate it (the next close does)"
+                ));
+            }
+        }
         let block_page = data
             .pointer("/settings/blockPage/enabled")
             .and_then(Value::as_bool)
@@ -368,9 +432,44 @@ impl NextDns {
             .map_err(|_| anyhow!("unexpected response shape"))
     }
 
+    /// Replaces the first wait after a 429 (tests use a short one).
+    #[cfg(test)]
+    pub(crate) fn with_retry_delay(mut self, delay: Duration) -> NextDns {
+        self.retry_delay = delay;
+        self
+    }
+
+    /// `call_once`, repeated after a 429 (rate limit): it waits `Retry-After`, or an
+    /// exponential delay, at most `RATE_LIMIT_MAX_DELAY`, and gives up after
+    /// `RATE_LIMIT_RETRIES` retries with the 429 as the error.
+    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<Value>> {
+        let mut delay = self.retry_delay;
+        let mut retries = 0;
+        loop {
+            match self.call_once(method.clone(), path, body.clone()).await {
+                Err(e) if retries < RATE_LIMIT_RETRIES && rate_limited(&e).is_some() => {
+                    let wait = rate_limited(&e)
+                        .flatten()
+                        .unwrap_or(delay)
+                        .min(RATE_LIMIT_MAX_DELAY);
+                    warn!("NextDNS rate limit, retrying in {}s", wait.as_secs_f32());
+                    tokio::time::sleep(wait).await;
+                    delay = delay.saturating_mul(2);
+                    retries += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// The JSON body of a successful call, if there is one. A non-empty
     /// `errors` member is a failure whatever the status says.
-    async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Option<Value>> {
+    async fn call_once(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Option<Value>> {
         let mut key = HeaderValue::from_str(&self.api_key)
             .map_err(|_| anyhow!("NEXTDNS_API_KEY has characters not allowed in a header"))?;
         key.set_sensitive(true);
@@ -383,6 +482,15 @@ impl NextDns {
         }
         let response = request.send().await.map_err(|e| e.without_url())?;
         let status = response.status();
+        if status.as_u16() == 429 {
+            let after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
+            return Err(RateLimited(after).into());
+        }
         let text = response.text().await.map_err(|e| e.without_url())?;
         let parsed: Option<Value> = serde_json::from_str(&text).ok();
 
@@ -419,6 +527,11 @@ impl NextDns {
     }
 }
 
+/// One of the two names is the other or a subdomain of it.
+fn overlaps(a: &str, b: &str) -> bool {
+    covers(a, b) || covers(b, a)
+}
+
 fn http_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -442,6 +555,23 @@ impl std::fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+/// A 429, with the server's `Retry-After` when it sent one in seconds.
+#[derive(Debug)]
+struct RateLimited(Option<Duration>);
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP 429: rate limited")
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// `Some(retry_after)` for a 429.
+fn rate_limited(error: &anyhow::Error) -> Option<Option<Duration>> {
+    error.downcast_ref::<RateLimited>().map(|e| e.0)
+}
 
 fn is_not_found(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ApiError>().is_some_and(|e| e.0 == 404)
@@ -1164,5 +1294,178 @@ mod tests {
         let cfg = config(vec![rewriting(&["a.example"])]);
         let error = dns(&server).profile_warnings(&cfg).await.unwrap_err();
         assert!(!format!("{error:#}").contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn close_deactivates_allowlist_entries_that_bypass_the_gate() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/a.example"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/profiles/abc123/allowlist"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id": "a.example", "active": true},
+                {"id": "www.a.example", "active": true},
+                {"id": "parent.example", "active": false},
+                {"id": "other.example", "active": true}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path_regex("^/profiles/abc123/allowlist/"))
+            .and(body_json(json!({"active": false})))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        dns(&server)
+            .apply(&pausing(&["a.example"]), false, &[gate()])
+            .await
+            .unwrap();
+        let mut sent = writes(&server).await;
+        sent.sort();
+        assert_eq!(
+            sent,
+            [
+                "PATCH /profiles/abc123/allowlist/a.example",
+                "PATCH /profiles/abc123/allowlist/www.a.example",
+                "PATCH /profiles/abc123/denylist/a.example",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn open_leaves_the_allowlist_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/a.example"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        dns(&server)
+            .apply(&pausing(&["a.example"]), true, &[gate()])
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| !r.url.path().contains("allowlist")));
+    }
+
+    #[tokio::test]
+    async fn allowlist_failure_does_not_fail_the_close() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/a.example"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        // GET allowlist is not mounted: 404.
+        dns(&server)
+            .apply(&pausing(&["a.example"]), false, &[gate()])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_denylist_deactivates_overriding_allowlist() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/profiles/abc123/denylist"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id": "a.example", "active": true},
+                {"id": "b.example", "active": true}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/profiles/abc123/denylist/b.example"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/profiles/abc123/allowlist"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
+                {"id": "a.example", "active": true},
+                {"id": "b.example", "active": true}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path_regex("^/profiles/abc123/allowlist/"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        // a.example stays blocked, b.example is in an open window.
+        let wanted = [
+            ("a.example".to_string(), true),
+            ("b.example".to_string(), false),
+        ];
+        dns(&server).ensure_denylist(&wanted).await.unwrap();
+        let mut sent = writes(&server).await;
+        sent.sort();
+        assert_eq!(
+            sent,
+            [
+                "PATCH /profiles/abc123/allowlist/a.example",
+                "PATCH /profiles/abc123/denylist/b.example",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn check_warns_active_allowlist_entry() {
+        let server = MockServer::start().await;
+        mount_profile(
+            &server,
+            json!({"denylist": [], "allowlist": [
+                {"id": "sazka.example", "active": true},
+                {"id": "tipsport.example", "active": false},
+                {"id": "unrelated.example", "active": true}
+            ], "settings": {"blockPage": {"enabled": false}}}),
+        )
+        .await;
+        let cfg = config(vec![pausing(&["www.sazka.example", "tipsport.example"])]);
+        let warnings = dns(&server).profile_warnings(&cfg).await.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("www.sazka.example") && warnings[0].contains("allowlist"));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_is_retried_after_a_wait() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(204))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let dns = dns(&server).with_retry_delay(Duration::from_millis(5));
+        dns.apply(&pausing(&["a.example"]), true, &[gate()])
+            .await
+            .unwrap();
+        let patches = writes(&server).await.len();
+        assert_eq!(patches, 3);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_gives_up_after_the_retries() {
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .mount(&server)
+            .await;
+        let dns = dns(&server).with_retry_delay(Duration::from_millis(5));
+        let error = dns
+            .apply(&pausing(&["a.example"]), true, &[gate()])
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("429"), "{error:#}");
+        assert_eq!(writes(&server).await.len(), 1 + RATE_LIMIT_RETRIES as usize);
     }
 }

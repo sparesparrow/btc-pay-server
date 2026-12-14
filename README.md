@@ -26,7 +26,7 @@ Zavřená doména se v NextDNS přepíše (rewrite) na každou adresu z `nextdns
 - Brána musí poslouchat na portu 80 pod adresami z `gate_ips` (`serve` zkusí i `0.0.0.0:80`, neúspěch jen varuje) a aspoň jedna z nich musí být z klientova zařízení dosažitelná (LAN, Tailscale, nebo veřejná IP VPS).
 - HTTPS na zablokované doméně prohlížeč odmítne bez důvěryhodného certifikátu, viz varianty v `docs/`. Stránka na `http://` funguje hned.
 - Upozornění pro veřejnou bránu (VPS): kdokoli, kdo pošle hlavičku `Host` s doménou klienta (stačí `curl -H 'Host: ...'`), dostane stránku klienta, tedy adresu a seznam jeho domén (`/api/client/{slug}` zná jen toho, kdo zná slug). Tajemstvím je jen to, kdo kterou doménu platí; nedávej do konfigurace domény, jejichž existenci nechceš prozradit.
-- Rewrity, které démon vytvořil pro klienta nebo doménu odstraněnou z konfigurace, smaže při dalším startu. Záznam na denylistu (`denylist_pause`) se sám nemaže; smaž ho v NextDNS ručně. `paygate gen` jeho stránku ze `site_dir` odstraní.
+- Aktivní položka allowlistu pro doménu klienta, její nadřazenou doménu nebo poddoménu má v NextDNS přednost před denylistem a bránu by obešla. Každé zavření okna takové položky deaktivuje (`active: false`) a `check-nextdns` na ně upozorní. Rewrity, které démon vytvořil pro klienta nebo doménu odstraněnou z konfigurace, smaže při dalším startu. Záznam na denylistu (`denylist_pause`) se sám nemaže; smaž ho v NextDNS ručně. `paygate gen` jeho stránku ze `site_dir` odstraní.
 - Esplora (mempool.space) se dotazuje na klienty postupně, jednoho po druhém v každém kole; při mnoha klientech nebo krátkém `chain.poll_seconds` hrozí limit počtu dotazů, zvyš interval nebo nastav vlastní `chain.esplora_url`.
 - Vlastní CA pro HTTPS (`paygate ca init`): dvouúrovňová, kořenový klíč se nikdy nezapíše na disk (vznikne v paměti, podepíše mezilehlou CA a zahodí se). Na disku jsou `ca.crt` (kořen, ten instaluj do zařízení; otisk vypíše `paygate ca fingerprint`), `int.crt` a `int.key` (`chmod 600`, jen na stroji brány). Obě CA jsou omezená Name Constraints na domény klientů a zakazují IP adresy. Zbytkové riziko: Name Constraints neomezují Common Name, takže velmi starý klient, který bez SAN spoléhá na CN, by přijal certifikát s CN mimo domény; dnešní prohlížeče a Android CN ignorují. Přidání domény = `paygate ca init --force` a nová instalace `ca.crt`.
 - Nasazení: `deploy/paygate.service` (systemd, běží pod dočasným uživatelem, port 80 přes `CAP_NET_BIND_SERVICE`). Konfiguraci unit načítá přes `LoadCredential=` z `/etc/paygate/paygate.toml` (`chmod 600`, root), klíč NextDNS jen z `/etc/paygate.env` (`chmod 600`).
@@ -97,6 +97,12 @@ okno, po vypršení zase `active:true`. Podsložky domén denylist pokrývá aut
 - `NEXTDNS_API_KEY`: klíč z `my.nextdns.io/account`.
 - `PAYGATE_CONFIG`: celý obsah `paygate.toml` (skutečná adresa a domény). Do repa se nikdy nedává.
 
+Doporučené třetí tajemství `PAYGATE_STATE_KEY` (dlouhé náhodné heslo, např. `openssl rand -base64 32`):
+workflow pak ukládá stav šifrovaně jako `paygate.db.enc`. Bez něj je `paygate.db` ve veřejné větvi
+čitelný a z txid a časů jde zjistit, kdy a jak často se odemykalo. Heslo si ulož i mimo GitHub, bez něj
+stav nepřečteš. Starší nešifrované verze zůstávají v historii větve; zbavíš se jich jen tak, že větev
+nahradíš jediným commitem s `paygate.db.enc` (force-push, udělej až po prvním šifrovaném běhu).
+
 Příklad konfigurace pro tento režim (`db_path` se ve workflow přepíše na `state/paygate.db`):
 
 ```toml
@@ -144,11 +150,14 @@ neúspěšný, ale nový stav se uloží i tak.
 
 - GitHub může naplánovaný běh zpozdit nebo úplně přeskočit (zvlášť v hodinách špičky). Okno se proto
   může zavřít až o ~5 až 10 minut později, než vypršelo.
-- U veřejného repa GitHub naplánované workflow po 60 dnech bez aktivity v repu vypne. Je potřeba ho
-  znovu zapnout (nebo čas od času něco commitnout do `main`; commity do `paygate-state` se nepočítají jako jistota).
+- U veřejného repa GitHub naplánované workflow po 60 dnech bez aktivity v repu vypne, a otevřené okno by
+  pak zůstalo otevřené. Workflow se proto v každém naplánovaném běhu samo znovu zapne (krok
+  „Keep the schedule alive“, oprávnění `actions: write`). Jednou za čas zkontroluj v Actions, že běží.
+- GitHub Actions je jediný, kdo okno zavře. Když běhy vypadnou, okno trvá do dalšího úspěšného běhu.
+  Pokud máš doma stroj, spolehlivější je `paygate serve`.
 - Logy a větev `paygate-state` jsou veřejné. Log obsahuje jen počty a obecné třídy chyb
   (`credited=0 opened=0 closed=0 errors=1 kind=nextdns`), nikdy adresy, domény ani částky. Větev stavu
-  obsahuje jen data veřejná na blockchainu (txid, sats) a slug klienta.
+  obsahuje data veřejná na blockchainu (txid, sats), časy a slug klienta; viz `PAYGATE_STATE_KEY` výše.
 - `min_confirmations` (výchozí 1): platba otevře okno až po potvrzení, takže první minuty po odeslání
   se nic neděje.
 - Workflow nemá triggery `push` ani `pull_request`, takže se tajemství k forkům nedostanou.
