@@ -18,6 +18,7 @@
     <Action sr="act0" name="HTTP Request">
       <Str sr="arg0">GET</Str>
       <Str sr="arg1">http://192.168.1.10/api/status/k7f3q9d2m4x8a1b6</Str>
+      <se>false</se>
     </Action>
     <Action sr="act1" name="If">
       <Str sr="arg0">%http_data !~ *&quot;open&quot;:true*</Str>

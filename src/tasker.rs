@@ -11,6 +11,8 @@ use crate::sitegen::escape;
 use anyhow::{bail, Context, Result};
 
 const PAYMENT_TEXT: &str = "Zaplať a odemkni";
+/// Tasker's "Continue Task After Error" flag of an action (`se` = stop on error).
+const CONTINUE_AFTER_ERROR: &str = "      <se>false</se>\n";
 const CONDITION: &str = "%http_data !~ *\"open\":true*";
 
 /// Tasker project XML: profile with an Application context for `apps`, and one task that
@@ -41,7 +43,12 @@ pub fn project_xml(status_url: &str, page_url: &str, apps: &[String]) -> Result<
     }
     xml.push_str("    </Context>\n  </Profile>\n");
     xml.push_str("  <Task sr=\"task1\">\n    <id>1</id>\n    <nme>Paygate</nme>\n    <pri>0</pri>\n");
-    xml.push_str(&action("act0", "HTTP Request", &["GET", status_url]));
+    // Continue after error: an unreachable gate leaves `%http_data` empty, the condition
+    // holds and the gate page is shown (fail closed). By default Tasker stops the task
+    // on an error, and the app would stay usable.
+    let mut request = action("act0", "HTTP Request", &["GET", status_url]);
+    request.insert_str(request.len() - "    </Action>\n".len(), CONTINUE_AFTER_ERROR);
+    xml.push_str(&request);
     xml.push_str(&action("act1", "If", &[CONDITION]));
     xml.push_str(&action("act2", "Go Home", &[]));
     xml.push_str(&action("act3", "Browse URL", &[page_url]));
@@ -341,5 +348,17 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!error.contains(SLUG) && !error.contains(OTHER_SLUG), "{error}");
+    }
+
+    #[test]
+    fn status_request_continues_after_error() {
+        let xml = project_xml(STATUS, PAGE, &apps(&[YOUTUBE])).unwrap();
+        let request = xml
+            .split("<Action ")
+            .find(|a| a.contains("name=\"HTTP Request\""))
+            .unwrap();
+        assert!(request.contains("<se>false</se>"), "{request}");
+        // Only the request: every other action keeps Tasker's default.
+        assert_eq!(xml.matches("<se>").count(), 1);
     }
 }

@@ -2,7 +2,8 @@ name: Watch
 
 # Jeden průchod hlídače plateb každých 5 minut (`paygate tick`), místo trvale běžícího
 # `paygate serve`. Repo je veřejné, takže logy jsou veřejné: `tick` tiskne jen počty
-# a obecné třídy chyb. Stav (SQLite) žije ve větvi `paygate-state`.
+# a obecné třídy chyb. Stav (SQLite) žije ve větvi `paygate-state`, se secretem
+# PAYGATE_STATE_KEY šifrovaný (paygate.db.enc), jinak čitelný pro kohokoli.
 #
 # Záměrně žádné triggery push / pull_request: tajemství se nesmí dostat k forkům.
 on:
@@ -12,6 +13,7 @@ on:
 
 permissions:
   contents: write # jen kvůli push do větve paygate-state
+  actions: write # jen kvůli znovuzapnutí tohoto workflow (GitHub ho po 60 dnech vypne)
 
 concurrency:
   group: paygate-watch
@@ -36,6 +38,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          PAYGATE_STATE_KEY: ${{ secrets.PAYGATE_STATE_KEY }}
         run: |
           set -u
           url="https://github.com/${REPO}"
@@ -43,7 +46,18 @@ jobs:
           git ls-remote --heads --exit-code "$url" paygate-state >/dev/null 2>&1 || rc=$?
           if [ "$rc" -eq 0 ]; then
             git clone --quiet --depth 1 --branch paygate-state "$url" state
-            if [ ! -f state/paygate.db ]; then
+            if [ -f state/paygate.db.enc ]; then
+              if [ -z "$PAYGATE_STATE_KEY" ]; then
+                echo "::error::State is encrypted (paygate.db.enc) but secret PAYGATE_STATE_KEY is not set."
+                exit 1
+              fi
+              umask 077
+              openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PAYGATE_STATE_KEY \
+                -in state/paygate.db.enc -out state/paygate.db || {
+                echo "::error::Cannot decrypt paygate.db.enc (wrong PAYGATE_STATE_KEY?)."
+                exit 1
+              }
+            elif [ ! -f state/paygate.db ]; then
               echo "::error::Branch paygate-state exists but paygate.db is missing. Refusing to create a new DB (it would treat real payments as history). Restore the file from git history."
               exit 1
             fi
@@ -59,6 +73,8 @@ jobs:
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "::add-mask::$auth"
           git -C state config http.https://github.com/.extraheader "AUTHORIZATION: basic $auth"
+          # Encryption is salted, so "unchanged" is decided on the plaintext.
+          if [ -f state/paygate.db ]; then sha256sum state/paygate.db > "$RUNNER_TEMP/db.sha256"; fi
 
       - name: Write config
         env:
@@ -89,11 +105,27 @@ jobs:
 
       - name: Save state
         if: steps.tick.outcome == 'success' || steps.tick.outcome == 'failure'
+        env:
+          PAYGATE_STATE_KEY: ${{ secrets.PAYGATE_STATE_KEY }}
         run: |
           set -eu
-          cd state
-          # *.db je v .gitignore hlavní větve; ve větvi stavu přidáváme soubor natvrdo.
-          git add -f paygate.db
+          if [ -n "$PAYGATE_STATE_KEY" ]; then
+            if [ -f state/paygate.db.enc ] && [ -f "$RUNNER_TEMP/db.sha256" ] && sha256sum --quiet -c "$RUNNER_TEMP/db.sha256"; then
+              echo "state: unchanged"
+              exit 0
+            fi
+            cd state
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PAYGATE_STATE_KEY \
+              -in paygate.db -out paygate.db.enc
+            # Plaintext from before the encryption leaves the branch tip (not its history).
+            git rm --quiet --cached --ignore-unmatch paygate.db
+            git add -f paygate.db.enc
+          else
+            echo "::warning::Secret PAYGATE_STATE_KEY is not set: paygate.db is stored unencrypted in the public branch paygate-state."
+            cd state
+            # *.db je v .gitignore hlavní větve; ve větvi stavu přidáváme soubor natvrdo.
+            git add -f paygate.db
+          fi
           if git diff --cached --quiet; then
             echo "state: unchanged"
             exit 0
@@ -109,7 +141,16 @@ jobs:
 
       - name: Remove config
         if: always()
-        run: rm -f "$RUNNER_TEMP/paygate.toml"
+        run: rm -f "$RUNNER_TEMP/paygate.toml" state/paygate.db
+
+      # GitHub vypne naplánované workflow veřejného repa po 60 dnech bez aktivity; pak by
+      # otevřené okno zůstalo otevřené navždy. Znovuzapnutí v každém běhu počítadlo nuluje.
+      - name: Keep the schedule alive
+        if: always() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh api -X PUT "repos/${REPO}/actions/workflows/watch.yml/enable" || echo "::warning::Cannot re-enable the workflow."
 
       - name: Fail on tick error
         if: steps.tick.outcome == 'failure'
