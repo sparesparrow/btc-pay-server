@@ -10,8 +10,7 @@ use chrono::{DateTime, Utc};
 use log::{info, warn};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,10 +34,10 @@ pub struct Watcher {
     ledger: Arc<Ledger>,
     nextdns: Arc<NextDns>,
     http: reqwest::Client,
-    closed_on_start: AtomicBool,
-    ticks: AtomicU64,
+    closed_on_start: bool,
+    ticks: u64,
     /// Failed closes in a row, per slug.
-    close_failures: Mutex<HashMap<String, u32>>,
+    close_failures: HashMap<String, u32>,
 }
 
 impl Watcher {
@@ -62,20 +61,21 @@ impl Watcher {
                 .timeout(WEBHOOK_TIMEOUT)
                 .build()
                 .expect("TLS backend of the HTTP client"),
-            closed_on_start: AtomicBool::new(false),
-            ticks: AtomicU64::new(0),
-            close_failures: Mutex::new(HashMap::new()),
+            closed_on_start: false,
+            ticks: 0,
+            close_failures: HashMap::new(),
         }
     }
 
     /// One round: payments of all clients first, then the windows. Failures are
     /// reported, never fatal, and retried by the next tick.
-    pub async fn tick(&self, now: DateTime<Utc>) -> TickReport {
+    pub async fn tick(&mut self, now: DateTime<Utc>) -> TickReport {
         let mut report = TickReport::default();
         // Someone may have changed NextDNS by hand: confirm the closed state now and then.
-        let before = self.ticks.fetch_add(1, Ordering::Relaxed);
+        let before = self.ticks;
+        self.ticks += 1;
         if before > 0 && before % REASSERT_EVERY == 0 {
-            self.closed_on_start.store(false, Ordering::Relaxed);
+            self.closed_on_start = false;
         }
         self.credit_payments(now, &mut report).await;
         self.close_on_start(now, &mut report).await;
@@ -84,7 +84,7 @@ impl Watcher {
     }
 
     /// Ticks every `chain.poll_seconds`, forever.
-    pub async fn run(self) {
+    pub async fn run(mut self) {
         let pause = Duration::from_secs(self.cfg.chain.poll_seconds);
         loop {
             let report = self.tick(Utc::now()).await;
@@ -133,8 +133,8 @@ impl Watcher {
 
     /// A client that never paid has no window row, so reconciling alone would
     /// never close it. Repeated until it has succeeded once.
-    async fn close_on_start(&self, now: DateTime<Utc>, report: &mut TickReport) {
-        if self.closed_on_start.load(Ordering::Relaxed) {
+    async fn close_on_start(&mut self, now: DateTime<Utc>, report: &mut TickReport) {
+        if self.closed_on_start {
             return;
         }
         let open: Vec<String> = match self.ledger.windows() {
@@ -146,19 +146,20 @@ impl Watcher {
             Err(e) => return report.errors.push(format!("ledger: {e:#}")),
         };
         match self.nextdns.ensure_closed_on_start(&self.cfg, &open).await {
-            Ok(()) => self.closed_on_start.store(true, Ordering::Relaxed),
+            Ok(()) => self.closed_on_start = true,
             Err(e) => report.errors.push(format!("{e:#}")),
         }
     }
 
-    async fn reconcile(&self, now: DateTime<Utc>, report: &mut TickReport) {
+    async fn reconcile(&mut self, now: DateTime<Utc>, report: &mut TickReport) {
         let rows = match self.ledger.windows() {
             Ok(rows) => rows,
             Err(e) => return report.errors.push(format!("ledger: {e:#}")),
         };
+        let cfg = Arc::clone(&self.cfg);
         for row in rows {
             // A client removed from the config keeps its row.
-            let Some(client) = self.cfg.clients.iter().find(|c| c.slug == row.slug) else {
+            let Some(client) = cfg.client(&row.slug) else {
                 continue;
             };
             let result = match row.open_until {
@@ -184,17 +185,14 @@ impl Watcher {
     }
 
     /// Counts failed closes in a row; the webhook hears of it once per streak.
-    async fn note_close(&self, client: &Client, failed: bool) {
-        let streak = {
-            let mut failures = self.close_failures.lock().unwrap_or_else(|e| e.into_inner());
-            if failed {
-                let count = failures.entry(client.slug.clone()).or_insert(0);
-                *count += 1;
-                *count
-            } else {
-                failures.remove(&client.slug);
-                0
-            }
+    async fn note_close(&mut self, client: &Client, failed: bool) {
+        let streak = if failed {
+            let count = self.close_failures.entry(client.slug.clone()).or_insert(0);
+            *count += 1;
+            *count
+        } else {
+            self.close_failures.remove(&client.slug);
+            0
         };
         if streak == CLOSE_FAILED_AFTER {
             if let Some(url) = &client.webhook {
@@ -421,7 +419,7 @@ mod tests {
         let rig = Rig::new(vec![paused()]).await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
 
         let report = watcher.tick(at(0)).await;
         assert_eq!(report.credited, [(SLUG.to_string(), "t1".to_string())]);
@@ -441,7 +439,7 @@ mod tests {
         let rig = Rig::new(vec![paused()]).await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 499)]));
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
 
         let report = watcher.tick(at(0)).await;
         assert!(report.credited.is_empty() && report.opened.is_empty());
@@ -454,7 +452,7 @@ mod tests {
         let rig = Rig::new(vec![paused()]).await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         watcher.tick(at(0)).await;
 
         assert!(watcher.tick(at(59)).await.closed.is_empty());
@@ -474,11 +472,11 @@ mod tests {
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
         {
-            let (watcher, _ledger) = rig.start();
+            let (mut watcher, _ledger) = rig.start();
             watcher.tick(at(0)).await;
         }
 
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         let report = watcher.tick(at(30)).await;
         assert!(report.credited.is_empty() && report.closed.is_empty());
         assert_eq!(window(&ledger).open_until, Some(at(60)));
@@ -498,12 +496,12 @@ mod tests {
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
         {
-            let (watcher, _ledger) = rig.start();
+            let (mut watcher, _ledger) = rig.start();
             watcher.tick(at(0)).await;
         }
 
         // Down past the end of the window.
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         let report = watcher.tick(at(90)).await;
         assert_eq!(report.closed, [SLUG]);
         assert_eq!(rig.patches().await.last(), Some(&change("a.example", BLOCK)));
@@ -517,14 +515,14 @@ mod tests {
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
         rig.cfg.nextdns.dry_run = true;
         {
-            let (watcher, ledger) = rig.start();
+            let (mut watcher, ledger) = rig.start();
             watcher.tick(at(0)).await;
             assert!(window(&ledger).applied);
         }
         assert!(rig.patches().await.is_empty());
 
         rig.cfg.nextdns.dry_run = false;
-        let (watcher, _ledger) = rig.start();
+        let (mut watcher, _ledger) = rig.start();
         let report = watcher.tick(at(1)).await;
         assert_eq!(report.opened, [SLUG]);
         assert_eq!(rig.patches().await, [change("a.example", ALLOW)]);
@@ -540,7 +538,7 @@ mod tests {
             .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
 
         let report = watcher.tick(at(0)).await;
         assert!(report.opened.is_empty());
@@ -562,7 +560,7 @@ mod tests {
             .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, ledger) =
+        let (mut watcher, ledger) =
             rig.start_with(|dns| dns.with_timeout(Duration::from_millis(100)));
 
         let report = watcher.tick(at(0)).await;
@@ -584,7 +582,7 @@ mod tests {
         .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, None);
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
 
         let report = watcher.tick(at(0)).await;
         assert!(report.credited.is_empty() && report.opened.is_empty());
@@ -601,7 +599,7 @@ mod tests {
     #[tokio::test]
     async fn payment_during_close_reopens() {
         let rig = Rig::new(vec![paused()]).await;
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         let paying = ledger.clone();
         Mock::given(method("PATCH"))
             .and(body_json(json!({"active": true})))
@@ -639,7 +637,7 @@ mod tests {
         let mut rig = Rig::new(vec![paused()]).await;
         rig.cfg.chain.min_confirmations = 2;
         rig.accept_all().await;
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         let mut payment = tx("t1", 1000);
         for (confirmations, credited) in [(0, 0), (1, 0), (2, 1), (3, 0)] {
             payment.confirmations = confirmations;
@@ -662,7 +660,7 @@ mod tests {
             .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
 
         assert!(watcher.tick(at(0)).await.opened.is_empty());
         assert!(!window(&ledger).applied);
@@ -687,7 +685,7 @@ mod tests {
             .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         watcher.tick(at(0)).await;
 
         // a.example gets blocked, b.example does not: the window stays to be closed.
@@ -723,7 +721,7 @@ mod tests {
             .expect(1)
             .mount(&rig.server)
             .await;
-        let (watcher, _ledger) = rig.start();
+        let (mut watcher, _ledger) = rig.start();
 
         assert_eq!(watcher.tick(at(0)).await.errors.len(), 1);
         assert!(watcher.tick(at(1)).await.errors.is_empty());
@@ -767,7 +765,7 @@ mod tests {
         let rewrites = || state.lock().unwrap().len();
 
         // Never paid: closed on start, the domain is rewritten to the gate.
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         let report = watcher.tick(at(0)).await;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(rewrites(), 1);
@@ -780,7 +778,7 @@ mod tests {
         assert!(window(&ledger).applied);
 
         // A restart inside the window keeps it open.
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         assert!(watcher.tick(at(2)).await.errors.is_empty());
         assert_eq!(rewrites(), 0);
 
@@ -790,7 +788,7 @@ mod tests {
         assert_eq!(window(&ledger).open_until, None);
 
         // A restart after the window finds the rewrite and adds nothing.
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
         assert!(watcher.tick(at(62)).await.errors.is_empty());
         assert_eq!(rewrites(), 1);
         assert_eq!(ledger.rewrites().unwrap().len(), 1);
@@ -808,7 +806,7 @@ mod tests {
     async fn closed_state_is_reasserted_periodically() {
         let rig = Rig::new(vec![paused()]).await;
         rig.accept_all().await;
-        let (watcher, _ledger) = rig.start();
+        let (mut watcher, _ledger) = rig.start();
         // Closed at start, then left alone for a while.
         for minute in 0..60 {
             watcher.tick(at(minute)).await;
@@ -846,7 +844,7 @@ mod tests {
             .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, _ledger) = rig.start();
+        let (mut watcher, _ledger) = rig.start();
         watcher.tick(at(0)).await;
         for minute in [60, 61, 62, 63, 64] {
             watcher.tick(at(minute)).await;
@@ -866,7 +864,7 @@ mod tests {
             .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, _ledger) = rig.start();
+        let (mut watcher, _ledger) = rig.start();
         assert!(watcher.tick(at(0)).await.errors.is_empty());
         watcher.tick(at(1)).await;
         watcher.tick(at(60)).await;
@@ -882,7 +880,7 @@ mod tests {
             .await;
         rig.accept_all().await;
         rig.chain.set(ADDR, Some(vec![tx("t1", 1000)]));
-        let (watcher, ledger) = rig.start();
+        let (mut watcher, ledger) = rig.start();
 
         let report = watcher.tick(at(0)).await;
         assert_eq!(report.opened, [SLUG]);
@@ -898,7 +896,7 @@ mod tests {
             drop(future);
         }
         let rig = Rig::new(vec![paused()]).await;
-        let (watcher, _ledger) = rig.start();
+        let (mut watcher, _ledger) = rig.start();
         send(watcher.tick(at(0)));
         send(watcher.run());
     }

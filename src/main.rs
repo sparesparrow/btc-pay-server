@@ -88,26 +88,17 @@ fn ca_command(args: &[String]) -> Result<ExitCode> {
         bail!(USAGE);
     }
     // export and fingerprint only read ca.crt: with --dir they need no configuration.
-    let config = if action == "init" || dir.is_none() {
-        Some(config::Config::load(Path::new(config_path))?)
-    } else {
-        None
-    };
-    let dir = match (&dir, &config) {
-        (Some(dir), _) => dir.clone(),
+    let load = || config::Config::load(Path::new(config_path));
+    let config = if action == "init" { Some(load()?) } else { None };
+    let dir = match (dir, &config) {
+        (Some(dir), _) => dir,
         (None, Some(config)) => config.tls_dir.clone(),
-        (None, None) => unreachable!("a missing --dir loads the config"),
+        (None, None) => load()?.tls_dir,
     };
     match action {
         "init" => {
             let config = config.as_ref().expect("init loads the config");
-            let domains: Vec<String> =
-                config.clients.iter().flat_map(|c| c.domains.clone()).collect();
-            if force {
-                ca::init_with(&dir, &domains, true)?;
-            } else {
-                ca::init(&dir, &domains)?;
-            }
+            ca::init_with(&dir, &config.all_domains(), force)?;
             println!("CA written to {} (int.key stays on this machine; the root key was never written)", dir.display());
             println!("SHA-256 {}", ca::fingerprint(&dir)?);
             println!("Install {} on the devices, compare the fingerprint there.", ca::export(&dir).display());
@@ -170,12 +161,15 @@ fn tasker_out(config_path: &str, out: Option<std::path::PathBuf>) -> Result<std:
     Ok(std::path::PathBuf::from("deploy/tasker/Paygate.prj.xml"))
 }
 
+/// The NextDNS key from the environment; blank counts as unset.
+fn nextdns_api_key() -> Option<String> {
+    std::env::var("NEXTDNS_API_KEY").ok().filter(|key| !key.trim().is_empty())
+}
+
 /// Generates the site, starts the watcher in the background and serves HTTP.
 fn serve(config: config::Config) -> Result<ExitCode> {
     // The key stays in the environment; the message does not repeat any value.
-    let key = std::env::var("NEXTDNS_API_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty());
+    let key = nextdns_api_key();
     if key.is_none() && !config.nextdns.dry_run {
         bail!("NEXTDNS_API_KEY is not set (put it in the service environment, or set nextdns.dry_run)");
     }
@@ -219,7 +213,7 @@ async fn start(config: config::Config, key: Option<String>, nextdns_url: &str) -
     }
     let listen = config.listen.clone();
     let cfg = Arc::new(config);
-    let all_domains: Vec<String> = cfg.clients.iter().flat_map(|c| c.domains.clone()).collect();
+    let all_domains = cfg.all_domains();
     let tls_config = tls::load_server_config(&cfg.tls_dir, &all_domains);
 
     let dns = Arc::new(
@@ -249,7 +243,7 @@ fn build_server(
     listen: &str,
     ledger: Arc<ledger::Ledger>,
     cfg: Arc<config::Config>,
-    tls_config: Option<Arc<rustls::ServerConfig>>,
+    tls_config: Option<rustls::ServerConfig>,
 ) -> Result<actix_web::dev::Server> {
     let mut server = HttpServer::new(move || http::app(ledger.clone(), cfg.clone()));
     server = server
@@ -264,7 +258,7 @@ fn build_server(
         match bind_dual_stack(443).and_then(prepare_listener) {
             Ok(listener) => {
                 server = server
-                    .listen_rustls_0_23(listener, (*tls_config).clone())
+                    .listen_rustls_0_23(listener, tls_config)
                     .context("cannot serve https on port 443")?;
                 info!("https on port 443");
             }
@@ -306,10 +300,7 @@ fn extra_port_80(listen: &str) -> Option<std::net::TcpListener> {
 
 /// Lists what the API key can see; exit code 2 when that is not what it should be.
 fn check_nextdns(config: &config::Config) -> Result<ExitCode> {
-    let key = std::env::var("NEXTDNS_API_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .context("NEXTDNS_API_KEY is not set")?;
+    let key = nextdns_api_key().context("NEXTDNS_API_KEY is not set")?;
     let profile = &config.nextdns.profile;
     let dns = nextdns::NextDns::new(
         key,
@@ -321,8 +312,8 @@ fn check_nextdns(config: &config::Config) -> Result<ExitCode> {
         .enable_all()
         .build()?;
     let profiles = runtime.block_on(dns.profiles())?;
-    for (id, name, role) in &profiles {
-        println!("{id}\t{role}\t{name}");
+    for p in &profiles {
+        println!("{}\t{}\t{}", p.id, p.role, p.name);
     }
     let mut warnings = nextdns::scope_warnings(&profiles, profile);
     warnings.extend(runtime.block_on(dns.profile_warnings(config))?);

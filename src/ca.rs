@@ -25,12 +25,13 @@ const CA_COMMON_NAME: &str = "Paygate local CA";
 const INT_COMMON_NAME: &str = "Paygate local CA intermediate";
 const CA_VALID_DAYS: i64 = 730;
 
-/// Creates the CA files; refuses to replace an existing key.
+/// `init_with` without `force`.
+#[cfg(test)]
 pub fn init(dir: &Path, domains: &[String]) -> Result<()> {
     init_with(dir, domains, false)
 }
 
-/// Like [`init`]; `force` replaces an existing key and certificates.
+/// Creates the CA files; refuses to replace an existing key unless `force`.
 pub fn init_with(dir: &Path, domains: &[String], force: bool) -> Result<()> {
     ensure!(!domains.is_empty(), "no client domains: the CA would sign nothing");
     let key_path = dir.join(INT_KEY_FILE);
@@ -48,7 +49,7 @@ pub fn init_with(dir: &Path, domains: &[String], force: bool) -> Result<()> {
         .create(dir)
         .with_context(|| format!("cannot create {}", dir.display()))?;
 
-    let dns = |d: &String| GeneralSubtree::DnsName(d.trim().trim_end_matches('.').to_lowercase());
+    let dns = |d: &String| GeneralSubtree::DnsName(crate::config::normalize_domain(d));
     let constraints = || -> Result<NameConstraints> {
         Ok(NameConstraints {
             // `invalid` can never be satisfied: with no permitted e-mail subtree, any

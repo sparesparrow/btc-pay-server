@@ -231,6 +231,21 @@ impl Config {
         format!("{base}/{slug}/")
     }
 
+    /// The client with this slug.
+    pub fn client(&self, slug: &str) -> Option<&Client> {
+        self.clients.iter().find(|c| c.slug == slug)
+    }
+
+    /// Every domain of every client.
+    pub fn all_domains(&self) -> Vec<String> {
+        self.clients.iter().flat_map(|c| c.domains.iter().cloned()).collect()
+    }
+
+    /// `/api/status/{slug}` under `status_base`.
+    pub fn status_url(&self, slug: &str) -> String {
+        format!("{}/api/status/{slug}", self.status_base())
+    }
+
     /// The client whose domain, or a subdomain of it, the `Host` header names.
     pub fn client_for_host(&self, host: &str) -> Option<&Client> {
         let host = normalize_domain(host.split(':').next()?);

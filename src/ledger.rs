@@ -56,7 +56,6 @@ pub struct RewriteRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
-    pub open: bool,
     /// `None` whenever closed.
     pub open_until: Option<DateTime<Utc>>,
     /// NextDNS has been changed to match the open window; always `false` when closed.
@@ -241,7 +240,6 @@ impl Ledger {
         let (until, applied) = row.unwrap_or((None, false));
         let open_until = until.map(time).transpose()?.filter(|until| *until > now);
         Ok(Status {
-            open: open_until.is_some(),
             open_until,
             applied: open_until.is_some() && applied,
         })
@@ -375,10 +373,10 @@ mod tests {
     #[test]
     fn status_follows_the_window() {
         let (_dir, ledger) = ledger();
-        let closed = Status { open: false, open_until: None, applied: false };
+        let closed = Status { open_until: None, applied: false };
         assert_eq!(ledger.status(SLUG, at(0)).unwrap(), closed);
         ledger.record_payment(SLUG, &tx("t1", &[]), 60, at(0)).unwrap();
-        let open = Status { open: true, open_until: Some(at(60)), applied: false };
+        let open = Status { open_until: Some(at(60)), applied: false };
         assert_eq!(ledger.status(SLUG, at(59)).unwrap(), open);
         assert_eq!(ledger.status(SLUG, at(60)).unwrap(), closed);
     }
@@ -390,7 +388,7 @@ mod tests {
         assert!(!ledger.status(SLUG, at(1)).unwrap().applied);
         ledger.set_applied(SLUG, true).unwrap();
         let status = ledger.status(SLUG, at(1)).unwrap();
-        assert!(status.open && status.applied);
+        assert!(status.open_until.is_some() && status.applied);
         // Closed is never "applied", whatever the flag says.
         assert!(!ledger.status(SLUG, at(61)).unwrap().applied);
     }

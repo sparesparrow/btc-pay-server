@@ -42,8 +42,7 @@ jobs:
         mkdir -p "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw"
         PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm i playwright-core
         npx playwright-core install --with-deps chromium
-        # The test starts /usr/bin/chromium; point it at the downloaded build.
-        CHROMIUM=$(node -e "console.log(require('playwright-core').chromium.executablePath())")
-        sudo ln -sf "$CHROMIUM" /usr/bin/chromium
+        # The test starts $CHROMIUM: the downloaded build.
+        echo "CHROMIUM=$(node -e "console.log(require('playwright-core').chromium.executablePath())")" >> "$GITHUB_ENV"
     - name: Extension test
       run: NODE_PATH="$RUNNER_TEMP/pw/node_modules" xvfb-run -a node tests/extension.spec.js

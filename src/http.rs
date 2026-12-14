@@ -66,22 +66,21 @@ fn origin_allowed(cfg: &Config, origin: &str) -> bool {
         .is_some_and(|host| !host.contains(['/', '@']) && cfg.client_for_host(host).is_some())
 }
 
-fn json_response(status: StatusCode, body: serde_json::Value) -> HttpResponse {
-    HttpResponse::build(status)
+fn json_response(body: serde_json::Value) -> HttpResponse {
+    HttpResponse::Ok()
         .insert_header((CACHE_CONTROL, "no-store"))
         .json(body)
 }
 
 async fn status(state: web::Data<State>, slug: web::Path<String>) -> HttpResponse {
     let slug = slug.into_inner();
-    if !state.cfg.clients.iter().any(|c| c.slug == slug) {
+    if state.cfg.client(&slug).is_none() {
         return HttpResponse::NotFound().finish();
     }
     match state.ledger.status(&slug, Utc::now()) {
         Ok(status) => json_response(
-            StatusCode::OK,
             json!({
-                "open": status.open,
+                "open": status.open_until.is_some(),
                 "open_until": status.open_until.map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true)),
                 "applied": status.applied,
             }),
@@ -96,11 +95,10 @@ async fn status(state: web::Data<State>, slug: web::Path<String>) -> HttpRespons
 /// Only the client's own domains and page address, so the extension needs no other data.
 async fn client_info(state: web::Data<State>, slug: web::Path<String>) -> HttpResponse {
     let slug = slug.into_inner();
-    let Some(client) = state.cfg.clients.iter().find(|c| c.slug == slug) else {
+    let Some(client) = state.cfg.client(&slug) else {
         return HttpResponse::NotFound().finish();
     };
     json_response(
-        StatusCode::OK,
         json!({"domains": client.domains, "page_url": state.cfg.page_url(&slug)}),
     )
 }
